@@ -163,21 +163,26 @@ pub(crate) fn tls_config(cfg: &Config) -> io::Result<rustls::ClientConfig> {
     }
 }
 
-async fn connect(cfg: &Config, info: &Mutex<ConnInfo>) -> io::Result<Box<dyn Io>> {
+async fn connect(cfg: &Config, info: &Mutex<ConnInfo>) -> io::Result<(Box<dyn Io>, Option<crate::identd::Registration>)> {
     let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port)).await?;
     tcp.set_nodelay(true)?;
     *info.lock().unwrap() = ConnInfo {
         local: tcp.local_addr().ok().map(|a| a.ip()),
         server: tcp.peer_addr().ok().map(|a| a.ip()),
     };
+    // listed before anything is sent, so the server's ident query (made as soon as it sees us) finds it
+    let listed = match (&cfg.identd, tcp.local_addr(), tcp.peer_addr()) {
+        (Some(reg), Ok(l), Ok(p)) => Some(reg.add(p.ip(), l.port(), p.port(), &cfg.user)),
+        _ => None,
+    };
     if !cfg.tls {
-        return Ok(Box::new(tcp));
+        return Ok((Box::new(tcp), listed));
     }
     let conf = tls_config(cfg)?;
     let name = rustls::pki_types::ServerName::try_from(cfg.host.clone())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let tls = tokio_rustls::TlsConnector::from(Arc::new(conf)).connect(name, tcp).await?;
-    Ok(Box::new(tls))
+    Ok((Box::new(tls), listed))
 }
 
 /// Reads CRLF/LF-terminated lines with a hard size cap; overlong lines are dropped.
@@ -252,7 +257,7 @@ async fn run(
     ev_tx: &mpsc::UnboundedSender<Event>,
     info: Arc<Mutex<ConnInfo>>,
 ) -> io::Result<String> {
-    let stream = timeout(CONNECT_TIMEOUT, connect(&cfg, &info))
+    let (stream, _listed) = timeout(CONNECT_TIMEOUT, connect(&cfg, &info))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timed out"))??;
     let _ = ev_tx.send(Event::Connected);

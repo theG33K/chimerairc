@@ -103,7 +103,7 @@ Almost everything is set from the **Options** menu; the program saves it for you
 
 | Where | What you can set |
 |---|---|
-| **Options → Preferences** (<kbd>Ctrl</kbd>+<kbd>P</kbd>) | Nick, user name, real name, quit message, timestamps, logging and the log folder, history lines on join, DCC address, ports and limits, client certificate. |
+| **Options → Preferences** (<kbd>Ctrl</kbd>+<kbd>P</kbd>) | Nick, user name, real name, quit message, timestamps, logging and the log folder, history lines on join, DCC address, ports and limits, client certificate, and an optional built-in ident server (port 113: servers that ask which user owns a connection are told your user name; answers only about your own connections, only to the server they go to). |
 | **Options → Theme** | Light, Dark, or Follow Windows. **Chat Colors…**, **Chat Font…** and **Interface Font…** change the look. |
 | **Options → Identities…** | A nickname, alternates, user name, real name and SASL account per network (the SASL password is asked at connect time). |
 | **Options → Auto-Perform…** | Commands that run when a network connects, e.g. `/msg NickServ identify {ask:Password}` — `{ask:…}` prompts you and never saves it. |

@@ -88,6 +88,8 @@ pub struct Settings {
     pub dcc_limit_kb: u64,
     /// Ask the router (UPnP) to forward the DCC port when we are behind one. Off by default.
     pub dcc_upnp: bool,
+    /// Answer ident queries (port 113) for our own connections, so servers show our user name.
+    pub identd: bool,
     /// Lines of chat history to ask for when joining a channel (0 = none); needs `chathistory`.
     pub history_on_join: u32,
     /// Show who is typing to us (the `+typing` tag), and tell others when we type.
@@ -154,6 +156,7 @@ impl Default for Settings {
             dcc_reject_chat: false,
             dcc_limit_kb: 0,
             dcc_upnp: false,
+            identd: false,
             history_on_join: 50,
             typing_show: true,
             typing_send: true,
@@ -257,6 +260,7 @@ impl Settings {
                 "dcc_reject_chat" => s.dcc_reject_chat = b,
                 "dcc_limit_kb" => s.dcc_limit_kb = v.parse().unwrap_or(0),
                 "dcc_upnp" => s.dcc_upnp = b,
+                "identd" => s.identd = b,
                 "sts" => s.sts.extend(StsPolicy::from_setting(v)),
                 "client_cert" => s.client_cert = v.into(),
                 "client_key" => s.client_key = v.into(),
@@ -375,12 +379,13 @@ impl Settings {
         );
         out.push_str(&format!("dcc_ip={}\ndcc_ports={}\n", one_line(&self.dcc_ip), one_line(&self.dcc_ports)));
         out.push_str(&format!(
-            "dcc_reject_exts={}\ndcc_max_mb={}\ndcc_reject_chat={}\ndcc_limit_kb={}\ndcc_upnp={}\nhistory_lines={}\ntyping_show={}\ntyping_send={}\nupdate_check={}\nupdate_last={}\n",
+            "dcc_reject_exts={}\ndcc_max_mb={}\ndcc_reject_chat={}\ndcc_limit_kb={}\ndcc_upnp={}\nidentd={}\nhistory_lines={}\ntyping_show={}\ntyping_send={}\nupdate_check={}\nupdate_last={}\n",
             one_line(&self.dcc_reject_exts),
             self.dcc_max_mb,
             flag(self.dcc_reject_chat),
             self.dcc_limit_kb,
             flag(self.dcc_upnp),
+            flag(self.identd),
             self.history_on_join,
             flag(self.typing_show),
             flag(self.typing_send),
@@ -565,6 +570,7 @@ mod tests {
         s.dcc_reject_chat = true;
         s.dcc_limit_kb = 512;
         s.dcc_upnp = true;
+        s.identd = true;
         s.history_on_join = 120;
         s.sts.push(StsPolicy { host: "irc.example.org".into(), port: 6697, expires: 1_900_000_000 });
         s.client_cert = "C:\\keys\\me.pem".into();

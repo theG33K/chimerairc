@@ -10,6 +10,7 @@ Where the project is and where it is going. These are plans and ideas, not promi
 - TLS by default, Strict Transport Security, client certificates
 - SASL: PLAIN, SCRAM-SHA-256 and EXTERNAL
 - Automatic reconnect with growing delays; passwords are never stored
+- An optional built-in ident server (RFC 1413, port 113) so servers see your chosen user name (Options > Preferences)
 
 **IRCv3**
 - `server-time`, `message-tags`, `echo-message`, `extended-join`, `multi-prefix`, `userhost-in-names`
@@ -60,7 +61,6 @@ Nothing is queued right now: see the ideas below.
   code; a new front end would sit on top of them.
 - 32-bit Windows and ARM64 builds
 - More IRCv3 as servers take it up
-- A built-in `identd` server
 - **Code signing**, on hold: SignPath's free program declined the project for now (no active user base yet), so releases stay
   unsigned and SmartScreen warns; see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)
 

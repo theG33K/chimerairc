@@ -40,6 +40,8 @@ pub struct Config {
     /// Extra trusted root certificates (a server with its own certificate authority, or a self-signed
     /// certificate you have decided to trust), in addition to the built-in public roots.
     pub extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    /// Where to list the connection so the ident server (see [`crate::identd`]) can answer for it.
+    pub identd: Option<crate::identd::Registry>,
 }
 
 /// `Thu Jan  1 00:00:00 1970 UTC` for a count of seconds since the Unix epoch.
@@ -100,6 +102,7 @@ impl Config {
             alt_nicks: Vec::new(),
             client_cert: None,
             extra_roots: Vec::new(),
+            identd: None,
         }
     }
 }

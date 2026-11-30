@@ -101,6 +101,9 @@ struct App {
     settings: Settings,
     logger: logger::Logger,
     dcc: dcc::State,
+    /// What the ident server answers for, and the server itself while it is switched on.
+    ident_reg: chimerairc_core::identd::Registry,
+    identd: Option<chimerairc_core::identd::Identd>,
 }
 
 mod dcc;
@@ -148,7 +151,33 @@ pub fn init() {
         .expect("tokio runtime");
     let settings = Settings::load();
     chimerairc_core::dcc::set_rate_limit(settings.dcc_limit_kb.saturating_mul(1024));
-    APP.with(|a| *a.borrow_mut() = Some(App { rt, conns: HashMap::new(), next: 1, settings, logger: logger::Logger::default(), dcc: dcc::State::default() }));
+    APP.with(|a| *a.borrow_mut() = Some(App { rt, conns: HashMap::new(), next: 1, settings, logger: logger::Logger::default(), dcc: dcc::State::default(), ident_reg: Default::default(), identd: None }));
+}
+
+/// Start or stop the ident server to match the setting. A failure (the port is taken, or not allowed) is
+/// reported in the first server window.
+fn sync_identd() {
+    let want = with(|a| a.settings.identd);
+    let running = with(|a| a.identd.is_some());
+    if want == running {
+        return;
+    }
+    if !want {
+        with(|a| a.identd = None);
+        return;
+    }
+    let result = with(|a| {
+        let reg = a.ident_reg.clone();
+        a.rt.block_on(chimerairc_core::identd::Identd::start(reg, chimerairc_core::identd::PORT))
+    });
+    match result {
+        Ok(server) => with(|a| a.identd = Some(server)),
+        Err(e) => {
+            let msg = format!("The ident server could not start on port {}: {e}. Another program may be using the port.", chimerairc_core::identd::PORT);
+            with(|a| a.settings.identd = false);
+            dialogs::message(ui::frame(), "Ident server", &msg);
+        }
+    }
 }
 
 fn settings() -> Settings {
@@ -160,6 +189,7 @@ fn quit_msg() -> String {
 }
 
 pub fn sync_menu() {
+    sync_identd();
     let (ts, tb, ul, lg) =
         with(|a| (a.settings.timestamps, a.settings.show_toolbar, a.settings.show_userlist, a.settings.logging));
     ui::set_timestamps_checked(ts);
@@ -850,6 +880,7 @@ fn base_config(host: &str, port: u16, tls: bool, nick: &str) -> Config {
     cfg.tls = tls;
     cfg.user = st.user;
     cfg.realname = st.realname;
+    cfg.identd = with(|a| a.settings.identd.then(|| a.ident_reg.clone()));
     cfg
 }
 
@@ -2607,6 +2638,7 @@ pub fn prefs_dialog() {
         Field::text("History lines on join (0 = off)", &s.history_on_join.to_string()),
         Field::text("TLS client certificate (PEM file)", &s.client_cert),
         Field::text("Client key file (if separate)", &s.client_key),
+        Field::wide_check("Answer ident requests (identd, port 113) so servers show my user name", s.identd),
     ];
     let Some(v) = dialogs::show(owner, "Preferences", &fields) else { return };
     let ok = |x: &str| !x.trim().is_empty() && !x.contains(char::is_whitespace);
@@ -2678,6 +2710,7 @@ pub fn prefs_dialog() {
         } else {
             bad_dcc.push("the port range must look like 5000-5100 (ports 1024 and up)");
         }
+        st.identd = v[17] == "1";
         st.save();
     });
     sync_menu();

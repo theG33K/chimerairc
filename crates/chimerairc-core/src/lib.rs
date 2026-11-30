@@ -8,6 +8,7 @@ pub mod clientcert;
 pub mod dcc;
 pub mod dcctls;
 mod event;
+pub mod identd;
 mod ignore;
 mod isupport;
 pub mod natpmp;
