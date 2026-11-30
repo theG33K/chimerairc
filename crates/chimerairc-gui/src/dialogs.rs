@@ -168,7 +168,22 @@ pub fn show(owner: HWND, title: &str, fields: &[Field]) -> Option<Vec<String>> {
             RegisterClassW(&wc);
         });
 
-        let (margin, label_w, ctrl_w, row_h, edit_h) = (px(14), px(120), px(250), px(30), px(24));
+        let (margin, ctrl_w, row_h, edit_h) = (px(14), px(250), px(30), px(24));
+        // The label column is as wide as its longest label needs (at least the usual width, at most 280).
+        let label_w = {
+            let dc = GetDC(None);
+            let old = SelectObject(dc, HGDIOBJ(ui::ui_font_raw() as *mut c_void));
+            let mut widest = 0;
+            for f in fields.iter().filter(|f| matches!(f.kind, FieldKind::Text | FieldKind::Password | FieldKind::Number | FieldKind::Sound)) {
+                let t: Vec<u16> = f.label.encode_utf16().collect();
+                let mut size = windows::Win32::Foundation::SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, &t, &mut size);
+                widest = widest.max(size.cx);
+            }
+            SelectObject(dc, old);
+            ReleaseDC(None, dc);
+            (widest + px(8)).clamp(px(120), px(280))
+        };
         // a sound row has two buttons after its box
         let (browse_w, play_w) = (px(34), px(48));
         let side = if fields.iter().any(|f| f.kind == FieldKind::Sound) { browse_w + play_w + px(8) } else { 0 };
