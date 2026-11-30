@@ -24,6 +24,10 @@ pub struct State {
     pub labeled: bool,
     /// The server carries client tags (`message-tags`), which replies and reactions need.
     pub tags: bool,
+    /// The server has `draft/metadata-2`.
+    pub metadata: bool,
+    /// The window a `/metadata` command was typed in (its answers go there); 0 when none.
+    pub metadata_window: isize,
     next_label: u32,
     /// Label -> the window the command was typed in.
     labels: VecDeque<(String, isize)>,
@@ -117,6 +121,7 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub fn marker(&self, window: &str) -> Option<&str> {
         self.read.get(window).map(String::as_str)
     }

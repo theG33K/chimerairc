@@ -147,6 +147,7 @@ const ID_OPT_UPDATE_START: usize = 180;
 const ID_OPT_SOUNDS: usize = 181;
 const ID_OPT_SCRIPTS_RELOAD: usize = 182;
 const ID_OPT_SCRIPTS_FOLDER: usize = 183;
+const ID_OPT_PROFILE: usize = 184;
 
 static FRAME: AtomicIsize = AtomicIsize::new(0);
 static MDI: AtomicIsize = AtomicIsize::new(0);
@@ -630,6 +631,7 @@ unsafe fn build_menu() -> windows::core::Result<HMENU> {
     add(opts, ID_OPT_PREFS, w!("&Preferences...\tCtrl+P"));
     add(opts, ID_OPT_HIGHLIGHTS, w!("&Highlights..."));
     add(opts, ID_OPT_SOUNDS, w!("&Sounds..."));
+    add(opts, ID_OPT_PROFILE, w!("My Pro&file (Metadata)..."));
     add(opts, ID_OPT_SCRIPTS_RELOAD, w!("Re&load Scripts"));
     add(opts, ID_OPT_SCRIPTS_FOLDER, w!("Open Scripts F&older"));
     add(opts, ID_OPT_IGNORES, w!("&Ignore List..."));
@@ -1280,6 +1282,7 @@ unsafe fn on_command(hwnd: HWND, id: usize) -> bool {
         ID_OPT_PREFS => app::prefs_dialog(),
         ID_OPT_HIGHLIGHTS => app::highlights_dialog(),
         ID_OPT_SOUNDS => app::sounds_dialog(),
+        ID_OPT_PROFILE => app::profile_dialog(),
         ID_OPT_SCRIPTS_RELOAD => app::scripts_reload_command(),
         ID_OPT_SCRIPTS_FOLDER => app::scripts_open_folder(),
         ID_OPT_IGNORES => app::ignore_dialog(),

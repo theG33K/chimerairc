@@ -88,6 +88,8 @@ struct Conn {
     backoff: Backoff,
     /// Labeled replies, and the recent messages that can be answered or reacted to (see `ircv3.rs`).
     v3: crate::ircv3::State,
+    /// What the server told us about people's metadata (see `metadata.rs`).
+    meta: crate::metadata::Store,
     /// Bumped whenever the user connects or quits, so a retry timer that is already running is ignored.
     retry_gen: u32,
 }
@@ -314,6 +316,7 @@ pub fn new_server_window() -> HWND {
                 retrying: false,
                 backoff: Backoff::default(),
                 v3: crate::ircv3::State::default(),
+                meta: crate::metadata::Store::default(),
                 retry_gen: 0,
             },
         );
@@ -462,6 +465,14 @@ pub fn window_closed(h: isize) {
 /// Called from WM_CLOSE of a child, before it is destroyed.
 pub fn child_closing(h: HWND) {
     let Some((kind, conn, name)) = ui::child(h).map(|c| (c.kind, c.conn, c.name.clone())) else { return };
+    if matches!(kind, Kind::Channel | Kind::Query) {
+        // what was remembered for replies and unread lines goes with the window
+        with(|a| {
+            if let Some(c) = a.conns.get_mut(&conn) {
+                c.v3.forget(&name.to_lowercase());
+            }
+        });
+    }
     match kind {
         Kind::Channel => {
             send(conn, Message::new("PART", &[&name]));
@@ -2777,6 +2788,31 @@ pub fn highlights_dialog() {
 }
 
 /// Options > Sounds: which sound plays for which event.
+/// Options > My Profile: the details other people can see next to your name, kept by servers that have metadata.
+pub fn profile_dialog() {
+    use crate::metadata::PROFILE_KEYS;
+    let current = settings().profile;
+    let value = |k: &str| current.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let capable = with(|a| a.conns.values().any(|c| c.client.is_some() && c.v3.metadata));
+    let mut fields = vec![Field::note(if capable {
+        "These details are kept by the server and shown to other people. Leave a box empty to remove it."
+    } else {
+        "These details are sent to servers that keep metadata (none of your connections does just now); they are sent when you connect to one. Leave a box empty to remove it."
+    })];
+    for (k, label) in PROFILE_KEYS {
+        fields.push(Field::text(label, &value(k)));
+    }
+    let Some(v) = dialogs::show(ui::frame(), "My Profile", &fields) else { return };
+    let new: Vec<(String, String)> = PROFILE_KEYS.iter().enumerate().map(|(i, (k, _))| ((*k).to_owned(), v[i + 1].trim().to_owned())).collect();
+    with(|a| {
+        for (k, val) in &new {
+            a.settings.set_profile(k, val);
+        }
+        a.settings.save();
+    });
+    v3::send_profile(&new, &current);
+}
+
 pub fn sounds_dialog() {
     use crate::sounds::{self, EVENTS};
     let (chosen, background) = with(|a| (a.settings.sounds.clone(), a.settings.sounds_background));
@@ -3021,6 +3057,7 @@ fn command(h: HWND, kind: Kind, conn: u32, name: &str, cmd: &str) {
                 "  /history [lines]    /history before|after [point] [lines]    /history around <point>    /history between <point> <point>   chat history from the server (when it has it)",
                 "  Pasting several lines asks first (and sends them about one a second; /stoppaste stops it). Drop a file on a private chat, or on a name in the user list, to send it by DCC.",
                 "  /invite <nick> [#channel]    /reply <nick> <text>   answer that person's latest message    /react <nick> <emoji>   (/unreact takes it back)",
+                "  /metadata set|get|list|clear|sub|unsub ...   your profile and other people's (display name, status, pronouns ...) on servers that have metadata; also Options > My Profile",
                 "  /script   list the Lua scripts (/script reload, /script unload <name>, /script folder)   scripts can add commands of their own",
                 "  /sound   the sounds for events (/sound <name or file> tries one, /sound <event> <sound> sets one; also Options > Sounds)",
                 "  /alias name text   make your own command (/alias lists them, /alias -d name removes)    /uptime   how long the program and this connection have been up",
@@ -3121,6 +3158,7 @@ fn command(h: HWND, kind: Kind, conn: u32, name: &str, cmd: &str) {
         "alias" => alias_command(h, rest),
         "sound" | "sounds" => sound_command(h, rest),
         "script" | "scripts" => scripts::command_script(h, rest),
+        "metadata" | "meta" => v3::metadata_command(h, conn, rest),
         "invite" => v3::invite_command(h, kind, conn, name, rest),
         "reply" => v3::reply_command(h, rest),
         "react" => v3::react_command(h, rest, false),
@@ -3651,6 +3689,7 @@ fn on_event(conn: u32, ev: Event) {
         Event::Connected => server_print(conn, "* Connected. Registering..."),
         Event::Registered { nick } => {
             play_sound("connected", "");
+            v3::on_registered(conn);
             scripts::event(conn, None, "", "connect", &[("nick", nick.as_str().into())]);
             with(|a| {
                 if let Some(c) = a.conns.get_mut(&conn) {
@@ -3694,6 +3733,8 @@ fn on_event(conn: u32, ev: Event) {
         }
         Event::Label { label } => v3::label(conn, label),
         Event::ReadMarker { target, time } => v3::marker(conn, &target, time),
+        Event::Metadata { target, key, visibility: _, value, notified } => v3::on_metadata(conn, &me, &target, &key, value, notified),
+        Event::StandardReply { kind, command, code, text } => v3::on_standard_reply(conn, &kind, &command, &code, &text),
         Event::Invite { by, nick, channel } => v3::on_invite(conn, &me, &by, &nick, &channel),
         Event::React { nick, target, msgid, emoji, remove } => v3::on_react(conn, &me, &nick, &target, &msgid, &emoji, remove),
         Event::Chat { source, target, text, kind, msgid, time, reply_to } => {
@@ -4025,7 +4066,16 @@ fn on_event(conn: u32, ev: Event) {
                 }
             }
             // 341: the server confirms an invitation we sent
-            let line = if code == 341 && params.len() >= 2 { format!("* Invited {} to {}", params[0], params[1]) } else { params.join(" ") };
+            let line = match code {
+                341 if params.len() >= 2 => format!("* Invited {} to {}", params[0], params[1]),
+                // metadata: what a subscription command answered
+                770 => format!("* Subscribed to: {}", params.join(" ")),
+                771 => format!("* Unsubscribed from: {}", params.join(" ")),
+                772 => format!("* Subscribed keys: {}", params.join(" ")),
+                774 => "* The server will send that metadata later.".to_owned(),
+                762 => String::new(),
+                _ => params.join(" "),
+            };
             if !line.is_empty() {
                 // a server that labels its answers sends them back to the window the command was typed in
                 match v3::answer_window(conn) {

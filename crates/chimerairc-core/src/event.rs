@@ -88,6 +88,12 @@ pub enum Event {
     Nick { old: String, new: String },
     /// `setname`: `nick` changed their real name.
     SetName { nick: String, realname: String },
+    /// `draft/metadata-2`: a metadata value of `target` (a nick, a channel, or `*` for us). `value` is `None` when the
+    /// key was removed or is not set. `notified` is true for a change the server announced (we are subscribed to the
+    /// key), false for the answer to something we asked (`METADATA GET`/`LIST`, or WHOIS).
+    Metadata { target: String, key: String, visibility: String, value: Option<String>, notified: bool },
+    /// A standard reply (`FAIL`, `WARN` or `NOTE`): the command it is about, a machine-readable code and the text.
+    StandardReply { kind: String, command: String, code: String, text: String },
     /// `read-marker`: where `target` was last read (on any of our devices); `None` when the server has no marker.
     ReadMarker { target: String, time: Option<String> },
     /// `invite-notify` (or an invitation to us): `by` invited `nick` to `channel`.

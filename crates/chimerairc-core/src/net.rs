@@ -34,6 +34,7 @@ enum Cmd {
     Reply { target: String, msgid: String, text: String },
     React { target: String, msgid: String, emoji: String, remove: bool },
     MarkRead(String, Option<String>),
+    Metadata(Vec<String>),
     Quit(Option<String>),
 }
 
@@ -109,6 +110,12 @@ impl Client {
     /// Tell the server `target` has been read up to `time` (`read-marker`), or with `None` ask where it was last read.
     pub fn read_marker(&self, target: &str, time: Option<&str>) -> bool {
         self.tx.send(Cmd::MarkRead(target.to_owned(), time.map(str::to_owned))).is_ok()
+    }
+
+    /// Send a `METADATA` command (`draft/metadata-2`); `params` is everything after the word. Sent only when the
+    /// server has the capability.
+    pub fn metadata(&self, params: &[&str]) -> bool {
+        self.tx.send(Cmd::Metadata(params.iter().map(|p| (*p).to_owned()).collect())).is_ok()
     }
 
     /// Send QUIT and close after the server hangs up (or a short grace period).
@@ -310,6 +317,10 @@ async fn run(
                     Some(Cmd::Send(m)) => write_msg(&mut wr, &m, ev_tx).await?,
                     Some(Cmd::Typing(target, state)) => {
                         session.typing(&target, state);
+                        pump(&mut session, &mut wr, ev_tx).await?;
+                    }
+                    Some(Cmd::Metadata(params)) => {
+                        session.metadata(&params);
                         pump(&mut session, &mut wr, ev_tx).await?;
                     }
                     Some(Cmd::MarkRead(target, time)) => {

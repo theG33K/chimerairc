@@ -40,6 +40,7 @@ end)
 | `part` | `nick`, `channel`, `mine` |
 | `invite` | `nick` (who invited), `invitee`, `channel`, `mine` (you were invited) |
 | `react` | `nick`, `target`, `emoji`, `msgid` (the message reacted to), `remove` (the reaction was taken back), `mine` |
+| `metadata` | `nick`, `key`, `value`, `removed` (the key was removed), `notified` (the server announced it; false for an answer to a request), `mine` |
 | `connect` | `nick` |
 | `disconnect` | none |
 | `input` | the handler gets the typed line as text; **return `true`** to keep it from being sent or run |

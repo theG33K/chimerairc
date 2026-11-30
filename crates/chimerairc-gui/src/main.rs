@@ -38,6 +38,7 @@ mod about;
 mod alias;
 mod identity;
 mod ircv3;
+mod metadata;
 mod linkinfo;
 mod paste;
 mod logsearch;

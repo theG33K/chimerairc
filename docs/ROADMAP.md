@@ -17,7 +17,9 @@ Where the project is and where it is going. These are plans and ideas, not promi
 - `chathistory` with `/history before|after|around|between`, typing indicators, `MONITOR`
 - `invite-notify` (see who is invited to a channel, and `/invite`), `labeled-response` (a server's answer to `/whois` comes
   back to the window you typed it in), message replies and reactions (`/reply`, `/react`, or right-click a name), and
-  `read-marker` (a "new messages" line where you stopped reading, kept in step between devices)
+  `read-marker` (a "new messages" line where you stopped reading, kept in step between devices), and `metadata` (your
+  profile: display name, status, pronouns and more, and theirs; `/metadata`, Options > My Profile), plus the server's
+  `FAIL`/`WARN`/`NOTE` replies
 
 **Windows and panes**
 - MDI chat windows with a topic bar and a nick list that shows away marks
@@ -57,7 +59,7 @@ Nothing is queued right now: see the ideas below.
 - A **Linux version**. The protocol and engine crates (`chimerairc-proto`, `chimerairc-core`) contain no Windows-specific
   code; a new front end would sit on top of them.
 - 32-bit Windows and ARM64 builds
-- More IRCv3, such as `metadata`
+- More IRCv3 as servers take it up
 - A built-in `identd` server
 - **Code signing**, on hold: SignPath's free program declined the project for now (no active user base yet), so releases stay
   unsigned and SmartScreen warns; see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)

@@ -34,6 +34,8 @@ pub struct Settings {
     pub sounds: Vec<(String, String)>,
     /// Play sounds only while the program is in the background.
     pub sounds_background: bool,
+    /// Our own metadata (profile) as (key, value), sent to servers that have `draft/metadata-2`.
+    pub profile: Vec<(String, String)>,
     pub highlights: Vec<Rule>,
     /// Write every window's output to a log file. Off by default: logs are private data.
     pub logging: bool,
@@ -123,6 +125,7 @@ impl Default for Settings {
             hl_flash: true,
             sounds: Vec::new(),
             sounds_background: true,
+            profile: Vec::new(),
             highlights: Vec::new(),
             logging: false,
             log_dir: String::new(),
@@ -187,6 +190,15 @@ fn one_line(s: &str) -> String {
 }
 
 impl Settings {
+    /// Set (or, with empty text, remove) one of our own metadata values.
+    pub fn set_profile(&mut self, key: &str, value: &str) {
+        self.profile.retain(|(k, _)| k != key);
+        let v = value.trim();
+        if !v.is_empty() {
+            self.profile.push((key.to_owned(), v.chars().filter(|c| !c.is_control()).take(400).collect()));
+        }
+    }
+
     /// Choose the sound for an event (replacing an earlier choice).
     pub fn set_sound(&mut self, event: &str, sound: &str) {
         self.sounds.retain(|(e, _)| e != event);
@@ -224,6 +236,13 @@ impl Settings {
                     }
                 }
                 "sounds_background" => s.sounds_background = b,
+                "profile" => {
+                    if let Some((k, val)) = v.split_once('\t') {
+                        if crate::metadata::valid_key(k) && !val.trim().is_empty() {
+                            s.set_profile(k, val);
+                        }
+                    }
+                }
                 "sound" => {
                     if let Some((event, sound)) = v.split_once('\t') {
                         s.set_sound(event, sound);
@@ -455,6 +474,9 @@ impl Settings {
             out.push_str("favorite=");
             out.push_str(&f.to_setting());
             out.push('\n');
+        }
+        for (key, value) in &self.profile {
+            out.push_str(&format!("profile={key}\t{value}\n"));
         }
         for (event, sound) in &self.sounds {
             let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");

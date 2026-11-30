@@ -14,6 +14,7 @@ pub(super) fn caps(conn: u32, enabled: &[String]) {
     with(|a| {
         if let Some(c) = a.conns.get_mut(&conn) {
             c.v3.labeled = enabled.iter().any(|e| e == "labeled-response");
+            c.v3.metadata = enabled.iter().any(|e| e == "draft/metadata-2");
             c.v3.tags = enabled.iter().any(|e| e == "message-tags");
         }
     });
@@ -152,6 +153,136 @@ pub(super) fn read_tick() {
     let time = with(|a| a.conns.get_mut(&conn).and_then(|c| c.v3.read_up_to(&key)));
     if let Some(t) = time {
         with(|a| a.conns.get(&conn).and_then(|c| c.client.as_ref()).map(|c| c.read_marker(&name, Some(&t))));
+    }
+}
+
+/// Registered: subscribe to the keys we show, and give the server our own details.
+pub(super) fn on_registered(conn: u32) {
+    let has = with(|a| a.conns.get(&conn).is_some_and(|c| c.v3.metadata));
+    if !has {
+        return;
+    }
+    let mut sub = vec!["*".to_owned(), "SUB".to_owned()];
+    sub.extend(crate::metadata::PROFILE_KEYS.iter().map(|(k, _)| (*k).to_owned()));
+    let profile = settings().profile;
+    with(|a| {
+        if let Some(cl) = a.conns.get(&conn).and_then(|c| c.client.as_ref()) {
+            cl.metadata(&sub.iter().map(String::as_str).collect::<Vec<_>>());
+            for (k, v) in &profile {
+                cl.metadata(&crate::metadata::set_params(k, v).iter().map(String::as_str).collect::<Vec<_>>());
+            }
+        }
+    });
+}
+
+/// The profile dialog changed our details: tell the servers that keep them (only what changed).
+pub(super) fn send_profile(new: &[(String, String)], old: &[(String, String)]) {
+    let was = |k: &str| old.iter().find(|(x, _)| x == k).map(|(_, v)| v.trim().to_owned()).unwrap_or_default();
+    with(|a| {
+        for c in a.conns.values() {
+            let (true, Some(cl)) = (c.v3.metadata, c.client.as_ref()) else { continue };
+            for (k, v) in new {
+                if was(k) != v.trim() {
+                    cl.metadata(&crate::metadata::set_params(k, v).iter().map(String::as_str).collect::<Vec<_>>());
+                }
+            }
+        }
+    });
+}
+
+/// Where the answer to a metadata command goes: the window it was typed in, else the one a label leads back to.
+fn answer_target(conn: u32) -> Option<isize> {
+    answer_window(conn)
+        .or_else(|| with(|a| a.conns.get(&conn).map(|c| c.v3.metadata_window)).filter(|h| *h != 0 && ui::child(hw(*h)).is_some()))
+}
+
+/// `/metadata ...`
+pub(super) fn metadata_command(h: HWND, conn: u32, rest: &str) {
+    // `show [nick]`: what we already know, without asking the server
+    if let Some(arg) = rest.trim().strip_prefix("show") {
+        let who = arg.trim();
+        let (target, label) = if who.is_empty() { ("*", "you".to_owned()) } else { (who, who.to_owned()) };
+        let all = with(|a| a.conns.get(&conn).map(|c| c.meta.all(target))).unwrap_or_default();
+        if all.is_empty() {
+            local(h, &format!("* Nothing is known about {label} yet (try /metadata list {who})."));
+        }
+        for (k, v) in all {
+            local(h, &crate::metadata::value_line(target, &k, Some(&v)));
+        }
+        return;
+    }
+    let params = match crate::metadata::parse_command(rest) {
+        Ok(p) => p,
+        Err(e) => return local(h, &format!("* {e}")),
+    };
+    if !with(|a| a.conns.get(&conn).is_some_and(|c| c.client.is_some())) {
+        return local(h, "* Not connected. Use /server <host>.");
+    }
+    if !with(|a| a.conns.get(&conn).is_some_and(|c| c.v3.metadata)) {
+        return local(h, "* This server does not support metadata (it needs the draft/metadata-2 capability).");
+    }
+    with(|a| {
+        if let Some(c) = a.conns.get_mut(&conn) {
+            c.v3.metadata_window = raw(h);
+        }
+    });
+    let refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    with(|a| a.conns.get(&conn).and_then(|c| c.client.as_ref()).map(|c| c.metadata(&refs)));
+}
+
+/// A metadata value: the answer to something asked, or a change announced by the server.
+pub(super) fn on_metadata(conn: u32, me: &str, target: &str, key: &str, value: Option<String>, notified: bool) {
+    let mine = target == "*" || eq_ic(target, me);
+    let who = if mine { "*" } else { target };
+    let (change, synced) = with(|a| {
+        let c = a.conns.get_mut(&conn)?;
+        let synced = c.registered_at.is_some_and(|t| t.elapsed().as_secs() > 20);
+        Some((c.meta.set(who, key, value.as_deref()), synced))
+    })
+    .unwrap_or((crate::metadata::Change { old: None, new: value.clone() }, false));
+    let removed = notified && value.is_none();
+    let fields = [
+        ("nick", Val::from(if mine { me } else { target })),
+        ("key", Val::from(key)),
+        ("value", Val::from(value.as_deref().unwrap_or(""))),
+        ("removed", Val::from(removed)),
+        ("notified", Val::from(notified)),
+        ("mine", Val::from(mine)),
+    ];
+    if !notified {
+        let line = crate::metadata::value_line(who, key, value.as_deref());
+        match answer_target(conn) {
+            Some(h) => print_k(h, LineKind::Info, &line),
+            None => server_print(conn, &line),
+        }
+    } else if !mine && crate::metadata::ANNOUNCED_KEYS.contains(&key) && (change.old.is_some() || synced) {
+        // the first values arrive in a burst after joining; later changes are worth a line in the windows of that person
+        if let Some(line) = crate::metadata::change_line(target, key, &change) {
+            for h in all_windows(conn) {
+                if ui::has_member(hw(h), target) {
+                    print_k(h, LineKind::Info, &line);
+                }
+            }
+        }
+    }
+    scripts::event(conn, None, "", "metadata", &fields);
+}
+
+/// `FAIL`, `WARN` or `NOTE` from the server.
+pub(super) fn on_standard_reply(conn: u32, kind: &str, command: &str, code: &str, text: &str) {
+    let line = format!("* {kind} {command} {code}: {text}");
+    let level = match kind {
+        "FAIL" => LineKind::Error,
+        "WARN" => LineKind::Notice,
+        _ => LineKind::Info,
+    };
+    let win = if command.eq_ignore_ascii_case("METADATA") { answer_target(conn) } else { answer_window(conn) };
+    match win {
+        Some(h) => print_k(h, level, &line),
+        None => match with(|a| a.conns.get(&conn).map(|c| c.server_win)).filter(|h| *h != 0) {
+            Some(h) => print_k(h, level, &line),
+            None => {}
+        },
     }
 }
 

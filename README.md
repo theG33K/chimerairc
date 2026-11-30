@@ -32,7 +32,7 @@ ChimeraIRC keeps what made IRC clients of days past pleasant — MDI chat window
 | | |
 |---|---|
 | 🔒 **Secure by default** | TLS everywhere, SASL PLAIN / SCRAM-SHA-256 / EXTERNAL (client certificates), Strict Transport Security. **No password is ever stored**: you are asked each time. |
-| 📡 **IRCv3** | `server-time`, `message-tags`, `echo-message`, `extended-join`, `account-notify`, `away-notify`, `chghost`, `setname`, `batch` (netsplit summaries), `chathistory`, typing indicators, `MONITOR`, `invite-notify`, `labeled-response`, message replies and reactions, `read-marker` (a "new messages" line, synced between devices). |
+| 📡 **IRCv3** | `server-time`, `message-tags`, `echo-message`, `extended-join`, `account-notify`, `away-notify`, `chghost`, `setname`, `batch` (netsplit summaries), `chathistory`, typing indicators, `MONITOR`, `invite-notify`, `labeled-response`, message replies and reactions, `read-marker` (a "new messages" line, synced between devices), `metadata` (your profile and theirs). |
 | 🪟 **Docked panes** | Servers, Events, Messages, Notices, URLs, Channels, Connections, Users, Buddies and Output panes; drag them to any edge, split, float, and save up to five layouts. |
 | 🎨 **Themes** | Light, Dark or follow Windows, all flat; choose your own chat colors and fonts. |
 | 💬 **Chat comforts** | Tab completion, highlights, clickable links (with a "where does this really go" hint), double-click a `#channel` or nick, find in window, log search, multi-line paste protection. |
@@ -83,6 +83,7 @@ full list, and press <kbd>Tab</kbd> to complete commands, `#channels` and nicks.
 | `/find <text>`, `/logsearch <text>` | Search the window; search your saved logs. |
 | `/script [reload\|unload name\|folder]` | List, reload or stop Lua scripts; scripts can add commands of their own. |
 | `/invite <nick> [#chan]`, `/reply <nick> <text>`, `/react <nick> <emoji>` | Invite someone; answer a person's latest message so the reply shows what it answers; react to it (`/unreact` takes it back). |
+| `/metadata set\|get\|list\|show ...` | Your profile (display name, status, pronouns, web address) and other people's, on servers that keep metadata. |
 | `/sound [event sound]` | List the event sounds, try one (`/sound message`) or set one (`/sound private mail`). |
 | `/alias [name text]`, `/uptime`, `/identity`, `/perform` | Your own commands, uptime, identities, connect scripts. |
 | `/quit [reason]`, `/clear`, `/close`, `/raw <line>` | Leave, tidy up, or send a raw IRC line. |
@@ -109,6 +110,7 @@ Almost everything is set from the **Options** menu; the program saves it for you
 | **Options → Aliases…** | Your own commands: `slap = /me slaps $1 around with a large trout`. |
 | **Options → Chat Colors…** | Colors of the chat text, and of owners, admins, ops, half-ops and voiced people in the nick list. |
 | **Options → Highlights…** | Words or regular expressions that light up a message: choose the color, limit a rule to some channels (`#rust #py* !#offtopic`, or `query` for private chats) and give it its own sound. |
+| **Options → My Profile (Metadata)…** | The details other people can see next to your name: display name, status, pronouns, web address, picture. Sent to servers that keep metadata each time you connect. |
 | **Options → Sounds…** | A sound for each event: highlight, private message, DCC offer, finished transfer, connected, disconnected. Pick a Windows sound or your own `.wav` file; sounds can be limited to when the program is in the background. |
 | **Options → Reload Scripts**, **Open Scripts Folder** | Lua scripts are `.lua` files in `%AppData%\ChimeraIRC\scripts`; see [docs/SCRIPTING.md](docs/SCRIPTING.md). |
 | **Options → Ignore List…** | People to hide. |

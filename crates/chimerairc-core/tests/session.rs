@@ -662,3 +662,71 @@ fn we_tell_the_server_what_we_have_read_only_when_it_has_the_capability() {
     assert!(!s.request_read_marker("#c"));
     assert!(wire(&mut s).is_empty());
 }
+
+
+// ------------------------------------------------------------------------------- metadata and standard replies
+
+#[test]
+fn the_metadata_capabilities_are_asked_for() {
+    let mut s = Session::new(Config::new("h", "me"));
+    s.start();
+    s.take_outbox();
+    feed(&mut s, ":srv CAP * LS :draft/metadata-2 draft/metadata-notify-2 message-tags");
+    let asked = wire(&mut s);
+    for cap in ["draft/metadata-2", "draft/metadata-notify-2"] {
+        assert!(asked.contains(&format!("CAP REQ {cap}")), "{cap}: {asked:?}");
+    }
+}
+
+#[test]
+fn metadata_changes_and_answers_are_reported() {
+    let mut s = caps_session("draft/metadata-2 draft/metadata-notify-2", "");
+    feed(&mut s, ":alice!a@h METADATA alice status * :away at lunch");
+    feed(&mut s, ":alice!a@h METADATA alice status *");
+    feed(&mut s, ":srv 761 me alice url * :https://example.org");
+    feed(&mut s, ":srv 760 me alice display-name * :Alice A.");
+    feed(&mut s, ":srv 766 me alice pronouns :no matching key");
+    let got: Vec<_> = s.take_events().into_iter().filter_map(|e| match e {
+        Event::Metadata { target, key, visibility, value, notified } => Some((target, key, visibility, value, notified)),
+        _ => None,
+    }).collect();
+    let alice = |k: &str, v: Option<&str>, n: bool, vis: &str| ("alice".to_string(), k.to_string(), vis.to_string(), v.map(str::to_string), n);
+    assert_eq!(got, vec![
+        alice("status", Some("away at lunch"), true, "*"),
+        alice("status", None, true, "*"),
+        alice("url", Some("https://example.org"), false, "*"),
+        alice("display-name", Some("Alice A."), false, "*"),
+        alice("pronouns", None, false, ""),
+    ]);
+}
+
+#[test]
+fn metadata_commands_are_sent_only_where_the_server_has_it() {
+    let mut s = caps_session("draft/metadata-2", "");
+    assert!(s.metadata(&["*".into(), "SET".into(), "status".into(), "out for lunch".into()]));
+    assert!(s.metadata(&["*".into(), "SUB".into(), "status".into(), "url".into()]));
+    assert!(!s.metadata(&[]));
+    assert!(!s.metadata(&["*".into(), "SET".into(), "x".into(), "bad\r\nQUIT".into()]));
+    assert_eq!(wire(&mut s), ["METADATA * SET status :out for lunch", "METADATA * SUB status url"]);
+    let mut s = caps_session("message-tags", "");
+    assert!(!s.metadata(&["*".into(), "LIST".into()]));
+    assert!(wire(&mut s).is_empty());
+}
+
+#[test]
+fn standard_replies_are_reported() {
+    let mut s = caps_session("message-tags", "");
+    feed(&mut s, ":srv FAIL METADATA KEY_INVALID bad!key :That key is not valid");
+    feed(&mut s, ":srv WARN CHATHISTORY INVALID_PARAMS :be careful");
+    feed(&mut s, ":srv NOTE * SOMETHING :for your information");
+    feed(&mut s, ":srv FAIL");
+    let got: Vec<_> = s.take_events().into_iter().filter_map(|e| match e {
+        Event::StandardReply { kind, command, code, text } => Some((kind, command, code, text)),
+        _ => None,
+    }).collect();
+    assert_eq!(got, vec![
+        ("FAIL".into(), "METADATA".into(), "KEY_INVALID".into(), "That key is not valid".into()),
+        ("WARN".into(), "CHATHISTORY".into(), "INVALID_PARAMS".into(), "be careful".into()),
+        ("NOTE".into(), "*".into(), "SOMETHING".into(), "for your information".into()),
+    ]);
+}

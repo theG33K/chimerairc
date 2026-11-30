@@ -34,6 +34,8 @@ const WANTED_CAPS: &[&str] = &[
     "invite-notify",
     "labeled-response",
     "draft/read-marker",
+    "draft/metadata-2",
+    "draft/metadata-notify-2",
 ];
 
 /// The chat history capability, under its final name and its draft one. Only asked for when the
@@ -502,6 +504,8 @@ impl Session {
             "TAGMSG" => self.on_tagmsg(m),
             "INVITE" => self.on_invite(m),
             "MARKREAD" => self.on_markread(m),
+            "METADATA" => self.on_metadata(m),
+            "FAIL" | "WARN" | "NOTE" => self.on_standard_reply(m),
             "SETNAME" => {
                 if let (Some(s), Some(realname)) = (&m.source, m.params.first()) {
                     self.emit(Event::SetName { nick: s.name.clone(), realname: realname.clone() });
@@ -779,6 +783,18 @@ impl Session {
                 if m.params.len() > 2 {
                     let toks = &m.params[1..m.params.len() - 1];
                     self.isupport.apply(toks);
+                }
+            }
+            // draft/metadata-2: RPL_WHOISKEYVALUE / RPL_KEYVALUE `<me> <target> <key> <visibility> :<value>`
+            760 | 761 => {
+                if let [_, target, key, vis, value, ..] = m.params.as_slice() {
+                    self.emit(Event::Metadata { target: target.clone(), key: key.clone(), visibility: vis.clone(), value: Some(value.clone()), notified: false });
+                }
+            }
+            // RPL_KEYNOTSET `<me> <target> <key> :no matching key`
+            766 => {
+                if let [_, target, key, ..] = m.params.as_slice() {
+                    self.emit(Event::Metadata { target: target.clone(), key: key.clone(), visibility: String::new(), value: None, notified: false });
                 }
             }
             730 | 731 | 734 | 303 => self.on_presence_numeric(code, m),
@@ -1059,6 +1075,31 @@ impl Session {
             return;
         }
         self.emit(Event::Typing { nick: src.name.clone(), target: target.clone(), state });
+    }
+
+    /// `METADATA <target> <key> <visibility> [:<value>]`: a change of a subscribed key (no value: it was removed).
+    fn on_metadata(&mut self, m: &Message) {
+        let [target, key, vis, rest @ ..] = m.params.as_slice() else { return };
+        let value = rest.first().cloned();
+        self.emit(Event::Metadata { target: target.clone(), key: key.clone(), visibility: vis.clone(), value, notified: true });
+    }
+
+    /// `FAIL|WARN|NOTE <command> <code> [context...] :<text>`
+    fn on_standard_reply(&mut self, m: &Message) {
+        let [command, code, rest @ ..] = m.params.as_slice() else { return };
+        let text = rest.last().cloned().unwrap_or_default();
+        self.emit(Event::StandardReply { kind: m.command.clone(), command: command.clone(), code: code.clone(), text });
+    }
+
+    /// Send a `METADATA` command (`draft/metadata-2`): `params` is everything after the word, for example
+    /// `["*", "SET", "status", "away"]`. Returns false when the server does not have the capability.
+    pub fn metadata(&mut self, params: &[String]) -> bool {
+        if !self.enabled.contains("draft/metadata-2") || params.is_empty() || params.iter().any(|p| p.contains(['\r', '\n', '\0'])) {
+            return false;
+        }
+        let refs: Vec<&str> = params.iter().map(String::as_str).collect();
+        self.send("METADATA", &refs);
+        true
     }
 
     /// `MARKREAD <target> timestamp=<time>` (or `*`): the server tells us where `target` was last read.
