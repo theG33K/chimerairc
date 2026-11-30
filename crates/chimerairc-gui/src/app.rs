@@ -669,12 +669,9 @@ pub fn scripts_open_folder() {
 pub fn update_check_on_start() {
     let due = with(|a| {
         let now = unix_now();
-        let due = a.settings.update_check && now.saturating_sub(a.settings.update_last) >= 24 * 3600;
-        if due {
-            a.settings.update_last = now;
-            a.settings.save();
-        }
-        due
+        // the time is recorded when an answer comes back (see `update_answer`), so a check that failed
+        // (no network yet, GitHub unreachable) is tried again at the next start
+        a.settings.update_check && now.saturating_sub(a.settings.update_last) >= 24 * 3600
     });
     if due {
         start_update_check(false);
@@ -687,6 +684,12 @@ pub fn update_answer() {
     let Some((manual, result)) = UPDATE_ANSWER.lock().unwrap().take() else { return };
     let owner = ui::frame();
     let current = current_version();
+    if result.is_ok() {
+        with(|a| {
+            a.settings.update_last = unix_now();
+            a.settings.save();
+        });
+    }
     match result {
         Ok(Outcome::Newer(r)) => {
             let kind = if r.prerelease { " (pre-release)" } else { "" };
@@ -2638,7 +2641,7 @@ pub fn prefs_dialog() {
         Field::text("History lines on join (0 = off)", &s.history_on_join.to_string()),
         Field::text("TLS client certificate (PEM file)", &s.client_cert),
         Field::text("Client key file (if separate)", &s.client_key),
-        Field::wide_check("Answer ident requests (identd, port 113) so servers show my user name", s.identd),
+        Field::wide_check("Answer ident requests (port 113)", s.identd),
     ];
     let Some(v) = dialogs::show(owner, "Preferences", &fields) else { return };
     let ok = |x: &str| !x.trim().is_empty() && !x.contains(char::is_whitespace);
