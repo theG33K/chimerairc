@@ -1,0 +1,9 @@
+[package]
+name = "chimerairc-v3"
+description = "ChimeraIRC IRCv3 bookkeeping: labels, replies, reactions, read markers and metadata (shared by the Windows and terminal programs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

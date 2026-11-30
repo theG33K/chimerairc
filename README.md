@@ -175,8 +175,9 @@ To make the installer and the portable ZIP (into `dist\`), see [`packaging/READM
 `chimerairc-tui` is a text-mode client on the same engine, for Linux and other terminals (it also runs in Windows Terminal).
 It is early: connecting with TLS, channel and private windows, a nick list with ranks, scrollback, history, Tab completion,
 IRC colours and the everyday commands, plus highlights, an ignore list and a buddy list that work as in the Windows program,
-logging in with SASL or a server password, and automatic reconnecting. DCC, scripting, sounds and most settings are not
-there yet.
+logging in with SASL or a server password, automatic reconnecting, and the IRCv3 extras of the Windows program (message
+replies and reactions, read markers, labeled replies, metadata and your profile). DCC, scripting, sounds and most settings
+are not there yet.
 
 ```sh
 cargo run -p chimerairc-tui -- irc.libera.chat --nick yourname --join '#rust'
@@ -201,6 +202,13 @@ to 2 minutes (15 tries, with a little randomness), logs in the same way and join
 password you typed is kept in memory for that, and only for that: it is never written to disk, and it is forgotten when
 you `/disconnect`, when the client gives up, or when the server refuses it. `/disconnect` also stops a reconnect that is
 waiting. A server that never worked, such as a mistyped name, is not retried.
+
+**IRCv3:** where the server supports them, `/reply <nick> <text>` answers that person's latest message (the answer shows
+what it replies to), `/react <nick> <emoji>` and `/unreact` react to it, a line `---------- new messages ----------`
+marks what arrived while you were away (read markers also keep this in step between your devices, and the client tells the
+server what you have read), the answer to a command such as `/whois` comes back to the window you typed it in even if you
+have moved on, and `/metadata ...` and `/profile set <key> <value>` (display-name, status, pronouns, url, avatar) work
+with servers that keep metadata; the profile is kept in `lists.ini` and given to the server each time you connect.
 
 `/highlight add [-r] [-c] [-w] [-l] [-color red] [-in #a,#b] [-sound off] <word>`, `/ignore <nick|mask> [-msg] [-notice] [-ctcp] [-net host] [-in #a,#b]`
 and `/buddy add <nick> [group]` change the lists (each command alone lists them, `del` removes). They are kept in

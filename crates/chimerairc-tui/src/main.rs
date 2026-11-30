@@ -15,7 +15,7 @@ mod ui;
 
 use app::{App, NetId, Out};
 use chimerairc_core::{net, Config, Event};
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event as TermEvent, KeyEvent, KeyEventKind};
 use ratatui::crossterm::execute;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -29,6 +29,10 @@ enum Msg {
     Net(NetId, Event),
     /// A reconnect timer ran out (connection, generation).
     Retry(NetId, u32),
+    /// About once a second.
+    Tick,
+    /// The terminal gained (true) or lost (false) the user's attention.
+    Focus(bool),
 }
 
 const USAGE: &str = "ChimeraIRC (terminal)
@@ -132,9 +136,9 @@ fn main() -> io::Result<()> {
     spawn_input_thread(tx.clone());
 
     let mut terminal = ratatui::init();
-    let _ = execute!(io::stdout(), EnableBracketedPaste);
+    let _ = execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
     let result = run(&mut terminal, &mut app, &rt, tx, rx);
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     rt.shutdown_timeout(Duration::from_millis(200));
     result
@@ -146,6 +150,8 @@ fn spawn_input_thread(tx: mpsc::UnboundedSender<Msg>) {
             Ok(TermEvent::Key(k)) if k.kind != KeyEventKind::Release => Msg::Key(k),
             Ok(TermEvent::Paste(s)) => Msg::Paste(s),
             Ok(TermEvent::Resize(..)) => Msg::Redraw,
+            Ok(TermEvent::FocusGained) => Msg::Focus(true),
+            Ok(TermEvent::FocusLost) => Msg::Focus(false),
             Ok(_) => continue,
             Err(_) => break,
         };
@@ -163,6 +169,18 @@ fn run(
     mut rx: mpsc::UnboundedReceiver<Msg>,
 ) -> io::Result<()> {
     let mut clients: HashMap<NetId, net::Client> = HashMap::new();
+    {
+        let tx = tx.clone();
+        rt.spawn(async move {
+            let mut every_second = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                every_second.tick().await;
+                if tx.send(Msg::Tick).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     loop {
         if serve(app, rt, &tx, &mut clients) {
             // let the QUIT messages leave before the process ends
@@ -178,6 +196,8 @@ fn run(
                 Msg::Paste(s) => app.on_paste(&s),
                 Msg::Redraw => {}
                 Msg::Retry(id, generation) => app.on_retry(id, generation),
+                Msg::Tick => app.on_tick(),
+                Msg::Focus(on) => app.set_focus(on),
                 Msg::Net(id, ev) => {
                     let gone = matches!(ev, Event::Disconnected { .. });
                     app.on_net(id, ev);
@@ -248,6 +268,36 @@ fn serve(app: &mut App, rt: &tokio::runtime::Runtime, tx: &mpsc::UnboundedSender
                     tokio::time::sleep(delay).await;
                     let _ = tx.send(Msg::Retry(id, generation));
                 });
+            }
+            Out::SendLabeled(id, message, label) => {
+                if let Some(c) = clients.get(&id) {
+                    c.send_labeled(message, &label);
+                }
+            }
+            Out::Reply { net: id, target, msgid, text } => {
+                if let Some(c) = clients.get(&id) {
+                    c.reply(&target, &msgid, &text);
+                }
+            }
+            Out::React { net: id, target, msgid, emoji, remove } => {
+                if let Some(c) = clients.get(&id) {
+                    c.react(&target, &msgid, &emoji, remove);
+                }
+            }
+            Out::AskMarker(id, target) => {
+                if let Some(c) = clients.get(&id) {
+                    c.read_marker(&target, None);
+                }
+            }
+            Out::MarkRead { net: id, target, time } => {
+                if let Some(c) = clients.get(&id) {
+                    c.read_marker(&target, Some(&time));
+                }
+            }
+            Out::Metadata(id, params) => {
+                if let Some(c) = clients.get(&id) {
+                    c.metadata(&params.iter().map(String::as_str).collect::<Vec<_>>());
+                }
             }
             Out::Bell => {
                 let _ = io::stdout().write_all(b"").and_then(|()| io::stdout().flush());

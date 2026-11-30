@@ -172,7 +172,7 @@ jobs:
           fi
 
       - name: Test
-        run: cargo test -p chimerairc-proto -p chimerairc-core -p chimerairc-lists -p chimerairc-tui
+        run: cargo test -p chimerairc-proto -p chimerairc-core -p chimerairc-lists -p chimerairc-v3 -p chimerairc-tui
 
       - name: Make the tarball
         run: bash packaging/linux/build-tarball.sh

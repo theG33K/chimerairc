@@ -209,6 +209,7 @@ dependencies = [
  "chimerairc-core",
  "chimerairc-lists",
  "chimerairc-proto",
+ "chimerairc-v3",
  "embed-resource",
  "mlua",
  "regex",
@@ -251,11 +252,16 @@ dependencies = [
  "chimerairc-core",
  "chimerairc-lists",
  "chimerairc-proto",
+ "chimerairc-v3",
  "libc",
  "ratatui",
  "tokio",
  "unicode-width",
 ]
+
+[[package]]
+name = "chimerairc-v3"
+version = "0.1.10"
 
 [[package]]
 name = "compact_str"

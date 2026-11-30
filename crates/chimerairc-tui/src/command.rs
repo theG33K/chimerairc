@@ -39,6 +39,13 @@ pub enum Command {
     List(Option<String>),
     Names(Option<String>),
     Invite(String, Option<String>),
+    /// Answer someone's latest message: nick and text.
+    Reply(String, String),
+    /// React to someone's latest message: nick and emoji.
+    React(String, String),
+    Unreact(String, String),
+    Metadata(String),
+    Profile(String),
     Highlight(String),
     Ignore(String),
     Unignore(String),
@@ -219,6 +226,17 @@ pub fn parse(line: &str) -> Command {
             }
             Command::Invite(n.to_owned(), opt(ch))
         }
+        "reply" | "react" | "unreact" => {
+            let what = if c == "reply" { "text" } else { "emoji" };
+            let Some((nick, rest)) = chimerairc_v3::ircv3::split_nick_text(args) else { return Command::Bad(format!("Usage: /{c} <nick> <{what}>   (it goes to that person's latest message in this window)")) };
+            match c.as_str() {
+                "reply" => Command::Reply(nick.to_owned(), rest.to_owned()),
+                "react" => Command::React(nick.to_owned(), rest.to_owned()),
+                _ => Command::Unreact(nick.to_owned(), rest.to_owned()),
+            }
+        }
+        "metadata" | "meta" => Command::Metadata(args.to_owned()),
+        "profile" => Command::Profile(args.to_owned()),
         "highlight" | "highlights" | "hl" => Command::Highlight(args.to_owned()),
         "ignore" | "ignores" => Command::Ignore(args.to_owned()),
         "unignore" => Command::Unignore(args.to_owned()),
@@ -320,6 +338,14 @@ mod tests {
         assert_eq!(parse("/unignore 2"), Command::Unignore("2".into()));
         assert_eq!(parse("/buddy add alice"), Command::Buddy("add alice".into()));
         assert_eq!(parse("/bell on"), Command::Bell(Some("on".into())));
+        assert_eq!(parse("/reply bob good point"), Command::Reply("bob".into(), "good point".into()));
+        assert_eq!(parse("/react bob 👍"), Command::React("bob".into(), "👍".into()));
+        assert_eq!(parse("/unreact bob 👍"), Command::Unreact("bob".into(), "👍".into()));
+        assert_eq!(parse("/metadata set status away"), Command::Metadata("set status away".into()));
+        assert_eq!(parse("/meta list"), Command::Metadata("list".into()));
+        assert_eq!(parse("/profile set pronouns they/them"), Command::Profile("set pronouns they/them".into()));
+        bad("/reply bob");
+        bad("/react");
         bad("/win");
         bad("/win 0");
         bad("/frobnicate");

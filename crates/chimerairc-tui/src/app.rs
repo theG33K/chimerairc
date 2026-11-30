@@ -13,6 +13,8 @@ use chimerairc_lists::buddies;
 use chimerairc_lists::highlight::{self, Marks, Place};
 use chimerairc_lists::ignorelist;
 use chimerairc_proto::{format, Message, Source};
+use chimerairc_v3::{ircv3, metadata};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::collections::{HashSet, VecDeque};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -65,6 +67,18 @@ impl Line {
     }
 }
 
+impl Line {
+    /// Put what this line answers in front of its text, dimmed (`(re bob: "...")`).
+    fn prefix_context(&mut self, ctx: &str) {
+        let lead = format!("{ctx} ");
+        if !self.spans.is_empty() {
+            let dim = format::Style { italic: true, fg: Some(format::Rgb(0x90, 0x90, 0x90)), ..Default::default() };
+            self.spans.insert(0, format::Span { text: lead.clone(), style: dim });
+        }
+        self.text.insert_str(0, &lead);
+    }
+}
+
 /// A message's text ready to show: formatting parsed, highlights found.
 struct Styled {
     plain: String,
@@ -76,7 +90,12 @@ struct Styled {
     sound: String,
 }
 
+/// Window numbers that stay the same when other windows are closed (a label's answer finds its window by this).
+static NEXT_BUFFER: AtomicU32 = AtomicU32::new(1);
+
 pub struct Buffer {
+    /// Never changes and is never used twice.
+    pub id: u32,
     pub net: NetId,
     pub kind: Kind,
     pub name: String,
@@ -97,7 +116,7 @@ pub struct Buffer {
 
 impl Buffer {
     fn new(net: NetId, kind: Kind, name: &str) -> Buffer {
-        Buffer { net, kind, name: name.to_owned(), lines: Vec::new(), unread: 0, mention: false, topic: None, members: Vec::new(), joined: false, scroll: 0, modes: String::new(), nick_scroll: 0 }
+        Buffer { id: NEXT_BUFFER.fetch_add(1, Ordering::Relaxed), net, kind, name: name.to_owned(), lines: Vec::new(), unread: 0, mention: false, topic: None, members: Vec::new(), joined: false, scroll: 0, modes: String::new(), nick_scroll: 0 }
     }
 }
 
@@ -137,6 +156,12 @@ pub struct Net {
     last: Option<Last>,
     /// Channels to join again after a reconnect.
     rejoin: Vec<String>,
+    /// What the server can do (labels, tags, metadata) and what we remember for replies and read markers.
+    v3: ircv3::State,
+    /// What the server told us about people's metadata.
+    meta: metadata::Store,
+    /// When we registered (seconds since the epoch), to tell the first burst of metadata from later changes.
+    registered_at: i64,
 }
 
 /// How the connection was made, for the next one.
@@ -208,6 +233,18 @@ pub enum Out {
     Retry { net: NetId, generation: u32, delay: std::time::Duration },
     /// Ring the terminal bell.
     Bell,
+    /// Send a command and label it, so that where the server can, its answer comes back marked with the label.
+    SendLabeled(NetId, Message, String),
+    /// Say `text` in answer to the message `msgid`.
+    Reply { net: NetId, target: String, msgid: String, text: String },
+    /// React to the message `msgid` (or take the reaction back).
+    React { net: NetId, target: String, msgid: String, emoji: String, remove: bool },
+    /// Ask where `target` was last read (`read-marker`).
+    AskMarker(NetId, String),
+    /// Tell the server `target` was read up to `time`.
+    MarkRead { net: NetId, target: String, time: String },
+    /// A `METADATA` command: everything after the word.
+    Metadata(NetId, Vec<String>),
     Quit(NetId, Option<String>),
     Exit,
 }
@@ -221,6 +258,8 @@ pub struct App {
     pub show_buffers: bool,
     pub settings: Settings,
     pub lists: Lists,
+    /// The terminal has the user's attention (a terminal that does not say is taken to have it).
+    pub focused: bool,
     /// The question on the input line (a password, or whether to send it unencrypted), if any.
     prompt: Option<Prompt>,
     /// Connections that still have to ask their questions.
@@ -253,6 +292,9 @@ fn mentions(text: &str, nick: &str) -> bool {
     })
 }
 
+/// The line that divides what was read from what is new.
+const UNREAD_LINE: &str = "---------- new messages ----------";
+
 pub const HELP: &[&str] = &[
     "Commands: /server host[:port] [-plain] [-sasl account] [-pass]  /join #chan  /part  /msg nick text  /query nick  /me text  /nick new",
     "          /topic [text]  /kick nick  /mode ...  /whois nick  /away [why]  /list  /names  /invite nick",
@@ -273,6 +315,7 @@ impl App {
             show_buffers: true,
             settings,
             lists,
+            focused: true,
             prompt: None,
             waiting: VecDeque::new(),
             page: 10,
@@ -318,6 +361,9 @@ impl App {
         self.bufs.insert(at, Buffer::new(net, kind, name));
         if self.active >= at {
             self.active += 1;
+        }
+        if kind != Kind::Status && self.net(net).is_some_and(|n| n.state == NetState::Online) {
+            self.out.push(Out::AskMarker(net, name.to_owned())); // sent only where the server keeps read markers
         }
         at
     }
@@ -407,7 +453,7 @@ impl App {
             None => {
                 let id = self.next_net;
                 self.next_net += 1;
-                self.nets.push(Net { id, host: String::new(), port: 0, tls: true, nick: self.settings.nick.clone(), state: NetState::Idle, echo: false, join: Vec::new(), online: HashSet::new(), want_quit: false, ever_registered: false, retrying: false, retry_gen: 0, backoff: Backoff::default(), last: None, rejoin: Vec::new() });
+                self.nets.push(Net { id, host: String::new(), port: 0, tls: true, nick: self.settings.nick.clone(), state: NetState::Idle, echo: false, join: Vec::new(), online: HashSet::new(), want_quit: false, ever_registered: false, retrying: false, retry_gen: 0, backoff: Backoff::default(), last: None, rejoin: Vec::new(), v3: ircv3::State::default(), meta: metadata::Store::default(), registered_at: 0 });
                 let at = self.bufs.len();
                 self.bufs.insert(at, Buffer::new(id, Kind::Status, &spec.host));
                 id
@@ -431,6 +477,8 @@ impl App {
             n.backoff.reset();
             n.last = None;
             n.rejoin.clear();
+            n.v3 = ircv3::State::default();
+            n.meta = metadata::Store::default();
         }
         let status = self.status_of(id);
         self.bufs[status].name = spec.host.clone();
@@ -647,8 +695,10 @@ impl App {
                     n.ever_registered = true;
                     n.retrying = false;
                     n.backoff.reset();
+                    n.registered_at = clock::now();
                     std::mem::take(&mut n.join)
                 });
+                self.send_profile_on_connect(id);
                 self.status_line(id, LineKind::Info, &format!("Logged in as {nick}."));
                 for ch in join.unwrap_or_default() {
                     self.send(id, "JOIN", &[&ch]);
@@ -656,7 +706,11 @@ impl App {
             }
             Event::CapsEnabled { enabled } => {
                 if let Some(n) = self.net_mut(id) {
-                    n.echo = enabled.iter().any(|c| c == "echo-message");
+                    let has = |c: &str| enabled.iter().any(|e| e == c);
+                    n.echo = has("echo-message");
+                    n.v3.labeled = has("labeled-response");
+                    n.v3.metadata = has("draft/metadata-2");
+                    n.v3.tags = has("message-tags");
                 }
             }
             Event::SaslResult { ok, text } => {
@@ -671,10 +725,23 @@ impl App {
             }
             Event::StsPolicy { .. } => {}
             Event::StsUpgrade { port } => self.status_line(id, LineKind::Info, &format!("The server asks for TLS on port {port}: /server <host>:{port} to use it.")),
-            Event::Chat { source, target, text, kind, time, .. } => self.on_chat(id, &me, &source, &target, &text, kind, time.as_deref()),
+            Event::Chat { source, target, text, kind, time, msgid, reply_to } => self.on_chat(id, &me, &source, &target, &text, kind, time.as_deref(), msgid.as_deref(), reply_to.as_deref()),
             Event::History { target, lines } => {
                 let idx = self.ensure(id, if is_channel(&target) { Kind::Channel } else { Kind::Query }, &target);
-                for l in lines {
+                // where reading had stopped (read-marker): the first line after it gets a "new messages" line before it
+                let key = target.to_lowercase();
+                let marker = self.net(id).and_then(|n| n.v3.marker_at_open(&key).map(str::to_owned));
+                let unread_at = marker.and_then(|m| ircv3::first_unread(&lines.iter().map(|l| l.time.as_deref()).collect::<Vec<_>>(), &m));
+                for (i, l) in lines.into_iter().enumerate() {
+                    if unread_at == Some(i) {
+                        self.line(idx, LineKind::Info, UNREAD_LINE);
+                    }
+                    if let Some(n) = self.net_mut(id) {
+                        n.v3.note_time(&key, l.time.as_deref());
+                        if let Some(mid) = &l.msgid {
+                            n.v3.remember(&key, mid, &l.source.name, &format::strip(&l.text));
+                        }
+                    }
                     let kind = match l.kind {
                         ChatKind::Message => LineKind::Chat,
                         ChatKind::Notice => LineKind::Notice,
@@ -808,13 +875,26 @@ impl App {
                 let text = if same(&nick, &me) { format!("{by} invites you to {channel} (/join {channel})") } else { format!("{by} invited {nick} to {channel}") };
                 self.here_or_status(id, LineKind::Info, &text);
             }
-            Event::React { nick, target, emoji, remove, .. } => {
-                if let Some(idx) = self.find(id, &target) {
-                    self.line(idx, LineKind::Info, &format!("{nick} {} {emoji}", if remove { "took back" } else { "reacted" }));
+            Event::React { nick, target, msgid, emoji, remove } => self.on_react(id, &me, &nick, &target, &msgid, &emoji, remove),
+            Event::Label { label } => {
+                if let Some(n) = self.net_mut(id) {
+                    n.v3.set_scope(label);
                 }
             }
+            Event::ReadMarker { target, time } => {
+                if let Some(n) = self.net_mut(id) {
+                    n.v3.set_marker(&target.to_lowercase(), time.as_deref());
+                }
+            }
+            Event::Metadata { target, key, value, notified, .. } => self.on_metadata(id, &me, &target, &key, value, notified),
             Event::StandardReply { kind, command, code, text } => {
-                self.here_or_status(id, if kind == "FAIL" { LineKind::Error } else { LineKind::Info }, &format!("{kind} {command} {code}: {text}"));
+                let level = if kind == "FAIL" { LineKind::Error } else { LineKind::Info };
+                let line = format!("{kind} {command} {code}: {text}");
+                let target = if command.eq_ignore_ascii_case("METADATA") { self.answer_buf(id) } else { self.scoped_buf(id) };
+                match target {
+                    Some(i) => self.line(i, level, &line),
+                    None => self.here_or_status(id, level, &line),
+                }
             }
             Event::NetSplit { servers, nicks, channels } => {
                 let text = format!("Netsplit {}: {} people quit", servers.join(" "), nicks.len());
@@ -832,12 +912,12 @@ impl App {
                     }
                 }
             }
-            Event::ListStart => self.status_line(id, LineKind::Info, "Channel list:"),
+            Event::ListStart => self.answer_line(id, LineKind::Info, "Channel list:"),
             Event::ListEntry { channel, users, topic } => {
                 let text = format!("{channel} ({users}) {}", format::strip(&topic));
-                self.status_line(id, LineKind::Info, text.trim_end());
+                self.answer_line(id, LineKind::Info, text.trim_end());
             }
-            Event::ListEnd => self.status_line(id, LineKind::Info, "End of the channel list."),
+            Event::ListEnd => self.answer_line(id, LineKind::Info, "End of the channel list."),
             Event::Numeric { code: 324, params } => {
                 // the modes of a channel we asked about: `#chan +nt [args]`
                 if let (Some(ch), Some(m)) = (params.first(), params.get(1)) {
@@ -852,7 +932,9 @@ impl App {
                 // answers to something the user asked, and errors, go to the window being looked at
                 let here = on_this_net && (matches!(code, 301 | 307 | 311..=319 | 330 | 338 | 378 | 379 | 671) || code >= 400);
                 let kind = if code >= 400 && code < 600 { LineKind::Error } else { LineKind::Info };
-                if here {
+                if let Some(i) = self.scoped_buf(id) {
+                    self.line(i, kind, &text); // the server labelled its answer: back to the window the command came from
+                } else if here {
                     self.here(kind, &text);
                 } else {
                     self.status_line(id, kind, &text);
@@ -886,9 +968,6 @@ impl App {
             | Event::Account { .. }
             | Event::ChgHost { .. }
             | Event::SetName { .. }
-            | Event::Metadata { .. }
-            | Event::ReadMarker { .. }
-            | Event::Label { .. }
             | Event::Typing { .. }
             | Event::NamesDone { .. } => {}
             Event::Presence { nick, online, announce, .. } => {
@@ -926,24 +1005,25 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_chat(&mut self, id: NetId, me: &str, source: &Source, target: &str, text: &str, kind: ChatKind, time: Option<&str>) {
+    fn on_chat(&mut self, id: NetId, me: &str, source: &Source, target: &str, text: &str, kind: ChatKind, time: Option<&str>, msgid: Option<&str>, reply_to: Option<&str>) {
         let from_me = same(&source.name, me);
         let server = source.user.is_none() && source.host.is_none() && (source.name.contains('.') || source.name == "*" || source.name.is_empty());
-        let idx = if is_channel(target) {
-            self.ensure(id, Kind::Channel, target)
+        // the window, and the conversation it belongs to (none for a notice that is shown where the user is looking)
+        let (idx, conversation) = if is_channel(target) {
+            (self.ensure(id, Kind::Channel, target), Some(target.to_lowercase()))
         } else if kind == ChatKind::Notice && server {
-            self.status_of(id)
+            (self.status_of(id), None)
         } else if from_me {
-            self.ensure(id, Kind::Query, target)
+            (self.ensure(id, Kind::Query, target), Some(target.to_lowercase()))
         } else if kind == ChatKind::Notice && self.find(id, &source.name).is_none() {
             // a notice (often from a service) with no conversation open: where the user is looking
             if self.bufs[self.active].net == id {
-                self.active
+                (self.active, None)
             } else {
-                self.status_of(id)
+                (self.status_of(id), None)
             }
         } else {
-            self.ensure(id, Kind::Query, &source.name)
+            (self.ensure(id, Kind::Query, &source.name), Some(source.name.to_lowercase()))
         };
         let here = if is_channel(target) { Place::Channel(target) } else { Place::Private };
         let st = self.styled(text, here, !from_me);
@@ -954,15 +1034,144 @@ impl App {
             ChatKind::Notice => LineKind::Notice,
             ChatKind::Action => LineKind::Action,
         };
-        let time = time.and_then(clock::iso_to_hhmm).unwrap_or_else(clock::now_hhmm);
-        let mut line = Line::new(time, line_kind, source.name.clone(), plain, mention, from_me);
+        // what the line says about a message it answers, and what is kept so that it can be answered itself
+        let mut context = None;
+        if let Some(key) = &conversation {
+            let reading = from_me || (idx == self.active && self.focused);
+            let mut needs_marker_line = false;
+            if let Some(n) = self.net_mut(id) {
+                context = reply_to.map(|r| ircv3::reply_context(n.v3.find(key, r)));
+                if let Some(mid) = msgid {
+                    n.v3.remember(key, mid, &source.name, &plain);
+                }
+                n.v3.note_time(key, time);
+                needs_marker_line = n.v3.needs_unread_line(key, reading);
+            }
+            if needs_marker_line {
+                self.line(idx, LineKind::Info, UNREAD_LINE);
+            }
+        }
+        let shown_time = time.and_then(clock::iso_to_hhmm).unwrap_or_else(clock::now_hhmm);
+        let mut line = Line::new(shown_time, line_kind, source.name.clone(), plain, mention, from_me);
         line.spans = st.spans;
         line.color = st.color;
         line.hit = st.hit;
+        if let Some(ctx) = context {
+            line.prefix_context(&ctx);
+        }
         self.push(idx, line);
         if mention && self.settings.bell && st.sound != "off" {
             self.out.push(Out::Bell);
         }
+    }
+
+    /// A reaction was added (or taken back).
+    #[allow(clippy::too_many_arguments)]
+    fn on_react(&mut self, id: NetId, me: &str, nick: &str, target: &str, msgid: &str, emoji: &str, remove: bool) {
+        let mine = same(nick, me);
+        // in a private chat the conversation is with the other person
+        let other = if mine { target } else { nick };
+        let key = if is_channel(target) { target.to_lowercase() } else { other.to_lowercase() };
+        let original = self.net(id).and_then(|n| n.v3.find(&key, msgid).cloned());
+        let line = ircv3::reaction_line(nick, mine, emoji, remove, original.as_ref());
+        let text = line.trim_start_matches("* ").to_owned();
+        match self.find(id, if is_channel(target) { target } else { other }) {
+            Some(i) => self.line(i, LineKind::Info, &text),
+            None => self.status_line(id, LineKind::Info, &format!("[{target}] {text}")),
+        }
+    }
+
+    /// A metadata value: the answer to something asked, or a change the server announced.
+    fn on_metadata(&mut self, id: NetId, me: &str, target: &str, key: &str, value: Option<String>, notified: bool) {
+        let mine = target == "*" || same(target, me);
+        let who = if mine { "*" } else { target };
+        let now = clock::now();
+        let Some(n) = self.net_mut(id) else { return };
+        let synced = n.registered_at != 0 && now - n.registered_at > 20;
+        let change = n.meta.set(who, key, value.as_deref());
+        if !notified {
+            let line = metadata::value_line(who, key, value.as_deref());
+            let i = self.answer_buf(id).unwrap_or_else(|| self.status_of(id));
+            self.line(i, LineKind::Info, line.trim_start_matches("* "));
+        } else if !mine && metadata::ANNOUNCED_KEYS.contains(&key) && (change.old.is_some() || synced) {
+            // the first values arrive in a burst after joining; later changes are worth a line in the windows of that person
+            if let Some(line) = metadata::change_line(target, key, &change) {
+                for i in 0..self.bufs.len() {
+                    if self.bufs[i].net == id && self.bufs[i].members.iter().any(|(_, m)| same(m, target)) {
+                        self.line(i, LineKind::Info, line.trim_start_matches("* "));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The window a labelled answer belongs to: the one its command was typed in.
+    fn scoped_buf(&self, net: NetId) -> Option<usize> {
+        let window = self.net(net)?.v3.scope_window()?;
+        self.bufs.iter().position(|b| b.id as isize == window)
+    }
+
+    /// Where the answer to a `/metadata` command goes: the window it was typed in.
+    fn answer_buf(&self, net: NetId) -> Option<usize> {
+        self.scoped_buf(net).or_else(|| {
+            let window = self.net(net)?.v3.metadata_window;
+            self.bufs.iter().position(|b| window != 0 && b.id as isize == window)
+        })
+    }
+
+    /// A line of an answer: in the window the command came from if the server labels its answers, else the server window.
+    fn answer_line(&mut self, net: NetId, kind: LineKind, text: &str) {
+        match self.scoped_buf(net) {
+            Some(i) => self.line(i, kind, text),
+            None => self.status_line(net, kind, text),
+        }
+    }
+
+    /// Send a command typed in the window being looked at; where the server labels answers they come back to it.
+    fn send_here(&mut self, net: NetId, cmd: &str, params: &[&str]) {
+        let m = Message::new(cmd, params);
+        let window = self.bufs[self.active].id as isize;
+        match self.net_mut(net).filter(|n| n.v3.labeled).map(|n| n.v3.new_label(window)) {
+            Some(label) => self.out.push(Out::SendLabeled(net, m, label)),
+            None => self.out.push(Out::Send(net, m)),
+        }
+    }
+
+    /// Registered: subscribe to the metadata we show and give the server our own details.
+    fn send_profile_on_connect(&mut self, id: NetId) {
+        if !self.net(id).is_some_and(|n| n.v3.metadata) {
+            return;
+        }
+        let mut sub = vec!["*".to_owned(), "SUB".to_owned()];
+        sub.extend(metadata::PROFILE_KEYS.iter().map(|(k, _)| (*k).to_owned()));
+        self.out.push(Out::Metadata(id, sub));
+        for (k, v) in self.lists.profile.clone() {
+            self.out.push(Out::Metadata(id, metadata::set_params(&k, &v)));
+        }
+    }
+
+    /// About once a second: the conversation being read is now read; tell the server so that other devices know.
+    pub fn on_tick(&mut self) {
+        if !self.focused {
+            return;
+        }
+        let b = &self.bufs[self.active];
+        if b.kind == Kind::Status {
+            return;
+        }
+        let (net, name) = (b.net, b.name.clone());
+        if !self.net(net).is_some_and(|n| n.state == NetState::Online) {
+            return;
+        }
+        let time = self.net_mut(net).and_then(|n| n.v3.read_up_to(&name.to_lowercase()));
+        if let Some(time) = time {
+            self.out.push(Out::MarkRead { net, target: name, time });
+        }
+    }
+
+    /// The terminal gained or lost the user's attention.
+    pub fn set_focus(&mut self, on: bool) {
+        self.focused = on;
     }
 
     /// Say something went wrong, in the window being looked at.
@@ -1119,6 +1328,131 @@ impl App {
         }
     }
 
+    /// `/reply <nick> <text>`: answer that person's latest message in this window.
+    fn reply_to(&mut self, nick: &str, text: &str) {
+        let (net, name, kind) = (self.bufs[self.active].net, self.bufs[self.active].name.clone(), self.bufs[self.active].kind);
+        if kind == Kind::Status {
+            return self.here(LineKind::Error, "/reply works in a channel or a private chat window.");
+        }
+        let Some(id) = self.online() else { return };
+        let key = name.to_lowercase();
+        let original = self.net(id).and_then(|n| n.v3.last_from(&key, nick).cloned());
+        let Some(original) = original else {
+            self.here(LineKind::Error, &format!("No recent message from {nick} with an id in this window; sending it as an ordinary message."));
+            return self.say_to(id, &name, &format!("{nick}: {text}"), false, false);
+        };
+        let mut pieces = text::split_message(text, MAX_TEXT).into_iter();
+        let first = pieces.next().unwrap_or_default();
+        self.out.push(Out::Reply { net: id, target: name.clone(), msgid: original.msgid.clone(), text: first.clone() });
+        if !self.net(net).is_some_and(|n| n.echo) {
+            let me = self.net(net).map(|n| n.nick.clone()).unwrap_or_default();
+            let mut line = Line::new(clock::now_hhmm(), LineKind::Chat, me, first, false, true);
+            line.prefix_context(&ircv3::reply_context(Some(&original)));
+            let active = self.active;
+            self.push(active, line);
+        }
+        for piece in pieces {
+            self.say_to(id, &name, &piece, false, false);
+        }
+    }
+
+    /// `/react <nick> <emoji>` (or `/unreact`): react to that person's latest message in this window.
+    fn react_to(&mut self, nick: &str, emoji: &str, remove: bool) {
+        let verb = if remove { "unreact" } else { "react" };
+        let (net, name, kind) = (self.bufs[self.active].net, self.bufs[self.active].name.clone(), self.bufs[self.active].kind);
+        if kind == Kind::Status {
+            return self.here(LineKind::Error, &format!("/{verb} works in a channel or a private chat window."));
+        }
+        let Some(id) = self.online() else { return };
+        if !self.net(id).is_some_and(|n| n.v3.tags) {
+            return self.here(LineKind::Error, "This server does not support reactions (it needs the message-tags capability).");
+        }
+        let key = name.to_lowercase();
+        let original = self.net(id).and_then(|n| n.v3.last_from(&key, nick).cloned());
+        let Some(original) = original else {
+            return self.here(LineKind::Error, &format!("No recent message from {nick} with an id in this window to react to."));
+        };
+        let emoji = emoji.split_whitespace().next().unwrap_or(emoji).to_owned();
+        self.out.push(Out::React { net: id, target: name, msgid: original.msgid.clone(), emoji: emoji.clone(), remove });
+        if !self.net(net).is_some_and(|n| n.echo) {
+            let line = ircv3::reaction_line("", true, &emoji, remove, Some(&original));
+            self.here(LineKind::Info, line.trim_start_matches("* "));
+        }
+    }
+
+    /// `/metadata ...`
+    fn metadata_command(&mut self, args: &str) {
+        let net = self.bufs[self.active].net;
+        // `show [nick]`: what is already known, without asking the server
+        if let Some(arg) = args.trim().strip_prefix("show") {
+            let who = arg.trim();
+            let (target, label) = if who.is_empty() { ("*", "you") } else { (who, who) };
+            let all = self.net(net).map(|n| n.meta.all(target)).unwrap_or_default();
+            if all.is_empty() {
+                self.here(LineKind::Info, &format!("Nothing is known about {label} yet (try /metadata list {who})."));
+            }
+            for (k, v) in all {
+                self.here(LineKind::Info, metadata::value_line(target, &k, Some(&v)).trim_start_matches("* "));
+            }
+            return;
+        }
+        let params = match metadata::parse_command(args) {
+            Ok(p) => p,
+            Err(e) => return self.here(LineKind::Error, &e),
+        };
+        let Some(id) = self.online() else { return };
+        let window = self.bufs[self.active].id as isize;
+        let Some(n) = self.net_mut(id) else { return };
+        if !n.v3.metadata {
+            return self.here(LineKind::Error, "This server does not support metadata (it needs the draft/metadata-2 capability).");
+        }
+        n.v3.metadata_window = window;
+        self.out.push(Out::Metadata(id, params));
+    }
+
+    /// `/profile`: our own details, kept in `lists.ini` and given to every server that keeps them.
+    fn profile_command(&mut self, args: &str) {
+        let words: Vec<&str> = args.split_whitespace().collect();
+        match words.split_first() {
+            None | Some((&"list", _)) => {
+                self.here(LineKind::Info, "Your profile (/profile set <key> <value>, /profile clear):");
+                for (k, label) in metadata::PROFILE_KEYS {
+                    let v = self.lists.profile.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str()).unwrap_or("not set");
+                    self.here(LineKind::Info, &format!("  {k} ({label}): {v}"));
+                }
+            }
+            Some((&"set", rest)) => {
+                let Some((key, value)) = rest.split_first() else { return self.here(LineKind::Error, "Usage: /profile set <key> [value]   (no value removes it)") };
+                if !metadata::PROFILE_KEYS.iter().any(|(k, _)| k == key) {
+                    let keys: Vec<&str> = metadata::PROFILE_KEYS.iter().map(|(k, _)| *k).collect();
+                    return self.here(LineKind::Error, &format!("The keys are {}.", keys.join(", ")));
+                }
+                let value = value.join(" ");
+                self.lists.set_profile(key, &value);
+                self.push_profile(&[((*key).to_owned(), value.clone())]);
+                self.here(LineKind::Info, &if value.trim().is_empty() { format!("{key} removed.") } else { format!("{key} set to {}.", value.trim()) });
+            }
+            Some((&"clear", _)) => {
+                let all: Vec<(String, String)> = self.lists.profile.iter().map(|(k, _)| (k.clone(), String::new())).collect();
+                self.lists.profile.clear();
+                self.push_profile(&all);
+                self.here(LineKind::Info, "Your profile is cleared.");
+            }
+            Some(_) => self.here(LineKind::Error, "Usage: /profile [list]   /profile set <key> [value]   /profile clear"),
+        }
+    }
+
+    /// Tell every connection that keeps metadata about changed profile values, and save the profile.
+    fn push_profile(&mut self, changed: &[(String, String)]) {
+        let nets: Vec<NetId> = self.nets.iter().filter(|n| n.state == NetState::Online && n.v3.metadata).map(|n| n.id).collect();
+        for id in nets {
+            for (k, v) in changed {
+                self.out.push(Out::Metadata(id, metadata::set_params(k, v)));
+            }
+        }
+        self.out.push(Out::SaveLists(self.lists.clone()));
+    }
+
     pub fn exec(&mut self, cmd: Command) {
         let cur = self.bufs[self.active].net;
         let (name, kind) = (self.bufs[self.active].name.clone(), self.bufs[self.active].kind);
@@ -1224,8 +1558,8 @@ impl App {
                     self.here(LineKind::Error, "This is not a channel window.");
                 } else if let Some(id) = self.online() {
                     match t {
-                        Some(t) => self.send(id, "TOPIC", &[&name, &t]),
-                        None => self.send(id, "TOPIC", &[&name]),
+                        Some(t) => self.send_here(id, "TOPIC", &[&name, &t]),
+                        None => self.send_here(id, "TOPIC", &[&name]),
                     }
                 }
             }
@@ -1249,45 +1583,50 @@ impl App {
                     if parts.is_empty() {
                         self.here(LineKind::Error, "Usage: /mode [target] <modes> [args]");
                     } else {
-                        self.send(id, "MODE", &parts);
+                        self.send_here(id, "MODE", &parts);
                     }
                 }
             }
             Command::Whois(n) => {
                 if let Some(id) = self.online() {
-                    self.send(id, "WHOIS", &[&n]);
+                    self.send_here(id, "WHOIS", &[&n]);
                 }
             }
             Command::Away(why) => {
                 if let Some(id) = self.online() {
                     match why {
-                        Some(w) => self.send(id, "AWAY", &[&w]),
-                        None => self.send(id, "AWAY", &[]),
+                        Some(w) => self.send_here(id, "AWAY", &[&w]),
+                        None => self.send_here(id, "AWAY", &[]),
                     }
                 }
             }
             Command::List(mask) => {
                 if let Some(id) = self.online() {
                     match mask {
-                        Some(m) => self.send(id, "LIST", &[&m]),
-                        None => self.send(id, "LIST", &[]),
+                        Some(m) => self.send_here(id, "LIST", &[&m]),
+                        None => self.send_here(id, "LIST", &[]),
                     }
                 }
             }
             Command::Names(ch) => {
                 let ch = ch.or_else(|| (kind == Kind::Channel).then(|| name.clone()));
                 if let (Some(ch), Some(id)) = (ch, self.online()) {
-                    self.send(id, "NAMES", &[&ch]);
+                    self.send_here(id, "NAMES", &[&ch]);
                 }
             }
             Command::Invite(nick, ch) => {
                 let ch = ch.or_else(|| (kind == Kind::Channel).then(|| name.clone()));
                 match (ch, self.online()) {
-                    (Some(ch), Some(id)) => self.send(id, "INVITE", &[&nick, &ch]),
+                    (Some(ch), Some(id)) => self.send_here(id, "INVITE", &[&nick, &ch]),
                     (None, Some(_)) => self.here(LineKind::Error, "Usage: /invite <nick> <#channel>"),
                     _ => {}
                 }
             }
+            Command::Reply(nick, t) => self.reply_to(&nick, &t),
+            Command::React(nick, emoji) => self.react_to(&nick, &emoji, false),
+            Command::Unreact(nick, emoji) => self.react_to(&nick, &emoji, true),
+            Command::Metadata(args) => self.metadata_command(&args),
+            Command::Profile(args) => self.profile_command(&args),
             Command::Highlight(args) => {
                 let r = listcmd::highlight(&mut self.lists, &args);
                 self.finish_list(r);
@@ -1324,7 +1663,10 @@ impl App {
             Command::Raw(line) => {
                 if let Some(id) = self.online() {
                     match Message::parse(&line) {
-                        Ok(m) => self.out.push(Out::Send(id, m)),
+                        Ok(m) => {
+                            let params: Vec<&str> = m.params.iter().map(String::as_str).collect();
+                            self.send_here(id, &m.command, &params);
+                        }
                         Err(e) => self.here(LineKind::Error, &format!("Not a valid IRC line: {e}")),
                     }
                 }
@@ -1337,6 +1679,9 @@ impl App {
                         if let Some(id) = self.online() {
                             self.send(id, "PART", &[&name]);
                         }
+                    }
+                    if let Some(n) = self.net_mut(cur) {
+                        n.v3.forget(&name.to_lowercase());
                     }
                     self.bufs.remove(self.active);
                     self.active = self.active.saturating_sub(1).min(self.bufs.len() - 1);
@@ -1473,7 +1818,7 @@ mod tests {
         a.on_net(1, chat("bob!b@h", "#rust", "me: are you there?"));
         assert_eq!(a.bufs[rust].unread, 2);
         assert!(a.bufs[rust].mention, "saying our nick marks the window");
-        assert_eq!(a.bufs[rust].lines[1].text, "hello everyone");
+        assert_eq!(a.bufs[rust].lines[2].text, "hello everyone", "after the join line and the new-messages line");
         // a private message opens a window of its own and always counts as a mention
         a.on_net(1, chat("carol!c@h", "me", "psst"));
         let q = a.find(1, "carol").unwrap();
@@ -2033,6 +2378,219 @@ mod tests {
             Out::Connect { sasl: None, .. } => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    fn chat_full(from: &str, target: &str, text: &str, time: &str, msgid: Option<&str>, reply_to: Option<&str>) -> Event {
+        Event::Chat { source: src(from), target: target.into(), text: text.into(), kind: ChatKind::Message, time: Some(time.into()), msgid: msgid.map(str::to_owned), reply_to: reply_to.map(str::to_owned) }
+    }
+
+    fn with_caps(a: &mut App, caps: &[&str]) {
+        a.on_net(1, Event::CapsEnabled { enabled: caps.iter().map(|c| c.to_string()).collect() });
+    }
+
+    #[test]
+    fn answers_to_labeled_commands_come_back_to_the_window_they_were_typed_in() {
+        let mut a = online();
+        with_caps(&mut a, &["labeled-response", "message-tags"]);
+        in_rust(&mut a);
+        type_line(&mut a, "/whois alice");
+        let out = a.take_out();
+        let (m, label) = out.iter().find_map(|o| if let Out::SendLabeled(_, m, l) = o { Some((m.clone(), l.clone())) } else { None }).expect("the command is labelled");
+        assert_eq!(m.encode(), "WHOIS alice");
+        a.select(0); // the user looks elsewhere while the server answers
+        a.on_net(1, Event::Label { label: Some(label) });
+        a.on_net(1, Event::Numeric { code: 311, params: vec!["alice u h * Real".into()] });
+        a.on_net(1, Event::Label { label: None });
+        let rust = a.find(1, "#rust").unwrap();
+        assert!(texts(&a, rust).iter().any(|t| t.contains("alice u h")), "it went to #rust");
+        assert!(!texts(&a, a.status_of(1)).iter().any(|t| t.contains("alice u h")));
+        // a server without labels gets plain commands
+        let mut b = online();
+        in_rust(&mut b);
+        type_line(&mut b, "/whois alice");
+        assert_eq!(sent(b.take_out()), ["WHOIS alice"]);
+    }
+
+    #[test]
+    fn a_reply_shows_what_it_answers_and_can_be_sent() {
+        let mut a = online();
+        in_rust(&mut a);
+        let rust = a.find(1, "#rust").unwrap();
+        a.on_net(1, chat_full("bob!b@h", "#rust", "anyone for lunch?", "2024-05-05T10:00:00.000Z", Some("m1"), None));
+        a.on_net(1, chat_full("carol!c@h", "#rust", "yes please", "2024-05-05T10:00:05.000Z", Some("m2"), Some("m1")));
+        let l = a.bufs[rust].lines.last().unwrap();
+        assert_eq!(l.text, "(re bob: \"anyone for lunch?\") yes please");
+        assert!(l.spans[0].text.starts_with("(re bob") && l.spans[0].style.italic, "the context is dimmed");
+        a.on_net(1, chat_full("dave!d@h", "#rust", "me too", "2024-05-05T10:00:09.000Z", Some("m3"), Some("unknown")));
+        assert!(a.bufs[rust].lines.last().unwrap().text.starts_with("(in reply to an earlier message)"));
+        // sending one: a reply tag goes out, and we show it ourselves because the server does not echo
+        type_line(&mut a, "/reply bob see you at noon");
+        let out = a.take_out();
+        assert!(out.iter().any(|o| matches!(o, Out::Reply { target, msgid, text, .. } if target == "#rust" && msgid == "m1" && text == "see you at noon")), "{out:?}");
+        let mine = a.bufs[rust].lines.last().unwrap();
+        assert!(mine.mine && mine.text.starts_with("(re bob:") && mine.text.ends_with("see you at noon"));
+        // nobody known with that name: an ordinary message, and a word about it
+        type_line(&mut a, "/reply zed hello");
+        assert_eq!(sent(a.take_out()), ["PRIVMSG #rust :zed: hello"]);
+        assert!(texts(&a, rust).iter().any(|t| t.contains("No recent message from zed")));
+        // with echo-message the server sends it back, so nothing is shown twice
+        with_caps(&mut a, &["echo-message"]);
+        let before = a.bufs[rust].lines.len();
+        type_line(&mut a, "/reply bob again");
+        assert_eq!(a.bufs[rust].lines.len(), before);
+    }
+
+    #[test]
+    fn reactions_are_sent_and_shown() {
+        let mut a = online();
+        in_rust(&mut a);
+        let rust = a.find(1, "#rust").unwrap();
+        a.on_net(1, chat_full("bob!b@h", "#rust", "I fixed the bug", "2024-05-05T10:00:00.000Z", Some("m1"), None));
+        type_line(&mut a, "/react bob 👍");
+        assert!(texts(&a, rust).last().unwrap().contains("This server does not support reactions"));
+        with_caps(&mut a, &["message-tags"]);
+        type_line(&mut a, "/react bob 👍 extra words are dropped");
+        let out = a.take_out();
+        assert!(out.iter().any(|o| matches!(o, Out::React { target, msgid, emoji, remove: false, .. } if target == "#rust" && msgid == "m1" && emoji == "👍")), "{out:?}");
+        assert!(texts(&a, rust).last().unwrap().starts_with("You reacted 👍 to bob's message: \"I fixed the bug\""));
+        type_line(&mut a, "/unreact bob 👍");
+        assert!(a.take_out().iter().any(|o| matches!(o, Out::React { remove: true, .. })));
+        type_line(&mut a, "/react nobody 👍");
+        assert!(texts(&a, rust).last().unwrap().contains("No recent message from nobody"));
+        // what others do
+        a.on_net(1, Event::React { nick: "carol".into(), target: "#rust".into(), msgid: "m1".into(), emoji: "❤".into(), remove: false });
+        assert_eq!(texts(&a, rust).last().unwrap(), "carol reacted ❤ to bob's message: \"I fixed the bug\"");
+        a.on_net(1, Event::React { nick: "carol".into(), target: "#rust".into(), msgid: "m1".into(), emoji: "❤".into(), remove: true });
+        assert!(texts(&a, rust).last().unwrap().starts_with("carol took back a reaction"));
+        // in a private chat the window is the other person's
+        a.on_net(1, chat_full("erin!e@h", "me", "psst", "2024-05-05T10:01:00.000Z", Some("p1"), None));
+        a.on_net(1, Event::React { nick: "erin".into(), target: "me".into(), msgid: "p1".into(), emoji: "😂".into(), remove: false });
+        let erin = a.find(1, "erin").unwrap();
+        assert!(texts(&a, erin).last().unwrap().starts_with("erin reacted 😂 to erin's message"));
+    }
+
+    #[test]
+    fn read_markers_divide_old_from_new_and_tell_the_server_what_was_read() {
+        use chimerairc_core::HistoryLine;
+        let mut a = online();
+        a.take_out();
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        assert!(a.take_out().contains(&Out::AskMarker(1, "#rust".into())), "a window that opens asks where it was read to");
+        a.on_net(1, Event::ReadMarker { target: "#rust".into(), time: Some("2024-05-05T10:00:00.000Z".into()) });
+        let hl = |t: &str, text: &str| HistoryLine { time: Some(t.into()), source: src("bob!b@h"), text: text.into(), kind: ChatKind::Message, msgid: None };
+        a.on_net(1, Event::History { target: "#rust".into(), lines: vec![hl("2024-05-05T09:58:00.000Z", "old one"), hl("2024-05-05T09:59:00.000Z", "old two"), hl("2024-05-05T10:01:00.000Z", "new one")] });
+        let rust = a.find(1, "#rust").unwrap();
+        let t = texts(&a, rust);
+        let at = t.iter().position(|x| x.contains("new messages")).expect("a line divides them");
+        assert_eq!((t[at - 1].as_str(), t[at + 1].as_str()), ("old two", "new one"));
+        // reading: the window being looked at is told to the server once a second, only when there is news
+        a.select(rust);
+        a.on_net(1, chat_full("bob!b@h", "#rust", "hello", "2024-05-05T10:02:00.000Z", None, None));
+        a.take_out();
+        a.on_tick();
+        assert_eq!(a.take_out(), vec![Out::MarkRead { net: 1, target: "#rust".into(), time: "2024-05-05T10:02:00.000Z".into() }]);
+        a.on_tick();
+        assert!(a.take_out().is_empty(), "nothing new to tell");
+        // away from the terminal: new messages are not read, get a line, and are told when the user is back
+        a.set_focus(false);
+        a.on_net(1, chat_full("bob!b@h", "#rust", "are you there", "2024-05-05T10:03:00.000Z", None, None));
+        let t = texts(&a, rust);
+        assert_eq!(t[t.len() - 2], "---------- new messages ----------");
+        a.on_tick();
+        assert!(a.take_out().is_empty());
+        a.set_focus(true);
+        a.on_tick();
+        assert_eq!(a.take_out(), vec![Out::MarkRead { net: 1, target: "#rust".into(), time: "2024-05-05T10:03:00.000Z".into() }]);
+        // a window that is not the one being looked at is not read
+        a.select(0);
+        a.on_net(1, chat_full("bob!b@h", "#rust", "later", "2024-05-05T10:04:00.000Z", None, None));
+        a.on_tick();
+        assert!(a.take_out().is_empty());
+    }
+
+    #[test]
+    fn metadata_is_subscribed_to_and_our_profile_is_given_when_we_connect() {
+        let mut a = app();
+        a.lists.set_profile("status", "at the keyboard");
+        a.connect(ServerSpec::new("irc.test", 6697, true), vec![]);
+        a.take_out();
+        a.on_net(1, Event::Connected);
+        with_caps(&mut a, &["draft/metadata-2", "message-tags"]);
+        a.on_net(1, Event::Registered { nick: "me".into() });
+        let out = a.take_out();
+        let metas: Vec<&Vec<String>> = out.iter().filter_map(|o| if let Out::Metadata(1, p) = o { Some(p) } else { None }).collect();
+        assert_eq!(metas.len(), 2, "{out:?}");
+        assert_eq!(&metas[0][..2], ["*", "SUB"]);
+        assert!(metas[0].contains(&"display-name".to_owned()) && metas[0].contains(&"status".to_owned()));
+        assert_eq!(metas[1], &["*", "SET", "status", "at the keyboard"]);
+        // a server without it is left alone
+        let mut b = online();
+        b.take_out();
+        b.on_net(1, Event::Registered { nick: "me".into() });
+        assert!(!b.take_out().iter().any(|o| matches!(o, Out::Metadata(..))));
+    }
+
+    #[test]
+    fn the_metadata_command_asks_and_the_answer_comes_back_where_it_was_typed() {
+        let mut a = online();
+        in_rust(&mut a);
+        type_line(&mut a, "/metadata list alice");
+        assert!(a.active_buf().lines.last().unwrap().text.contains("does not support metadata"));
+        with_caps(&mut a, &["draft/metadata-2"]);
+        type_line(&mut a, "/metadata set status gone fishing");
+        assert!(a.take_out().contains(&Out::Metadata(1, vec!["*".into(), "SET".into(), "status".into(), "gone fishing".into()])));
+        let rust = a.find(1, "#rust").unwrap();
+        a.select(0);
+        a.on_net(1, Event::Metadata { target: "*".into(), key: "status".into(), visibility: "*".into(), value: Some("gone fishing".into()), notified: false });
+        assert_eq!(texts(&a, rust).last().unwrap(), "You: status = gone fishing", "the window the command was typed in");
+        type_line(&mut a, "/metadata nonsense");
+        assert!(a.active_buf().lines.last().unwrap().kind == LineKind::Error);
+        a.select(rust);
+        type_line(&mut a, "/metadata show");
+        assert!(texts(&a, rust).iter().any(|t| t == "You: status = gone fishing"));
+        type_line(&mut a, "/metadata show stranger");
+        assert!(texts(&a, rust).last().unwrap().contains("Nothing is known about stranger"));
+    }
+
+    #[test]
+    fn changes_other_people_announce_are_shown_in_their_windows() {
+        let mut a = online();
+        in_rust(&mut a);
+        a.on_net(1, Event::Members { channel: "#rust".into(), members: vec![("".into(), "alice".into()), ("".into(), "me".into())] });
+        let rust = a.find(1, "#rust").unwrap();
+        let meta = |value: Option<&str>| Event::Metadata { target: "alice".into(), key: "status".into(), visibility: "*".into(), value: value.map(str::to_owned), notified: true };
+        a.on_net(1, meta(Some("at the gym")));
+        assert!(!texts(&a, rust).iter().any(|t| t.contains("alice set")), "the first value is part of the burst after joining");
+        a.on_net(1, meta(Some("back from the gym")));
+        assert_eq!(texts(&a, rust).last().unwrap(), "alice set their status: back from the gym");
+        a.on_net(1, meta(None));
+        assert_eq!(texts(&a, rust).last().unwrap(), "alice cleared their status");
+        a.on_net(1, Event::Metadata { target: "alice".into(), key: "url".into(), visibility: "*".into(), value: Some("https://x".into()), notified: true });
+        a.on_net(1, Event::Metadata { target: "alice".into(), key: "url".into(), visibility: "*".into(), value: Some("https://y".into()), notified: true });
+        assert_ne!(texts(&a, rust).last().unwrap(), "alice set their url: https://y", "only status and display name are announced");
+    }
+
+    #[test]
+    fn the_profile_is_kept_and_sent_to_servers_that_keep_it() {
+        let mut a = online();
+        with_caps(&mut a, &["draft/metadata-2"]);
+        a.take_out();
+        type_line(&mut a, "/profile set pronouns they/them");
+        let out = a.take_out();
+        assert!(out.contains(&Out::Metadata(1, vec!["*".into(), "SET".into(), "pronouns".into(), "they/them".into()])));
+        assert!(out.iter().any(|o| matches!(o, Out::SaveLists(l) if l.profile == vec![("pronouns".to_owned(), "they/them".to_owned())])));
+        type_line(&mut a, "/profile");
+        let t = texts(&a, a.active);
+        assert!(t.iter().any(|x| x == "  pronouns (Pronouns): they/them") && t.iter().any(|x| x == "  status (Status): not set"));
+        type_line(&mut a, "/profile set nonsense x");
+        assert!(a.active_buf().lines.last().unwrap().text.starts_with("The keys are display-name"));
+        type_line(&mut a, "/profile set pronouns");
+        assert!(a.take_out().contains(&Out::Metadata(1, vec!["*".into(), "SET".into(), "pronouns".into()])), "no value removes it");
+        type_line(&mut a, "/profile set status busy");
+        a.take_out();
+        type_line(&mut a, "/profile clear");
+        assert!(a.take_out().contains(&Out::Metadata(1, vec!["*".into(), "SET".into(), "status".into()])));
+        assert!(a.lists.profile.is_empty());
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub struct Lists {
     pub highlights: Vec<Rule>,
     pub ignores: Vec<Entry>,
     pub buddies: Vec<Buddy>,
+    /// Our own metadata (display name, status, ...) as (key, value), sent to servers that keep it.
+    pub profile: Vec<(String, String)>,
 }
 
 impl Lists {
@@ -27,6 +29,11 @@ impl Lists {
             match k.trim() {
                 "highlight" if l.highlights.len() < MAX_HIGHLIGHTS => l.highlights.extend(Rule::from_setting(v)),
                 "ignore" if l.ignores.len() < MAX_IGNORES => l.ignores.extend(Entry::from_setting(v)),
+                "profile" => {
+                    if let Some((k, v)) = v.split_once('\t') {
+                        l.set_profile(k, v);
+                    }
+                }
                 "buddy" => {
                     if let Some(b) = Buddy::from_setting(v) {
                         let _ = buddies::add(&mut l.buddies, &b.nick, &b.group, &b.note);
@@ -49,7 +56,22 @@ impl Lists {
         for b in &self.buddies {
             out.push_str(&format!("buddy={}\n", b.to_setting()));
         }
+        for (k, v) in &self.profile {
+            out.push_str(&format!("profile={k}\t{v}\n"));
+        }
         out
+    }
+
+    /// Set (or, with an empty value, remove) one profile value; only the known keys are kept.
+    pub fn set_profile(&mut self, key: &str, value: &str) {
+        if !chimerairc_v3::metadata::PROFILE_KEYS.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        self.profile.retain(|(k, _)| k != key);
+        let v: String = value.chars().filter(|c| !c.is_control()).take(400).collect();
+        if !v.trim().is_empty() {
+            self.profile.push((key.to_owned(), v.trim().to_owned()));
+        }
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -91,6 +113,8 @@ mod tests {
         e.notes = "noisy".into();
         ignorelist::add(&mut l.ignores, e);
         buddies::add(&mut l.buddies, "alice", "Work", "met on #rust").unwrap();
+        l.set_profile("status", "at the keyboard");
+        l.set_profile("pronouns", "they/them");
         l
     }
 
@@ -98,6 +122,19 @@ mod tests {
     fn the_lists_survive_a_round_trip() {
         let l = sample();
         assert_eq!(Lists::parse(&l.serialize()), l);
+    }
+
+    #[test]
+    fn the_profile_keeps_known_keys_and_removes_on_empty() {
+        let mut l = Lists::default();
+        l.set_profile("status", "busy");
+        l.set_profile("nonsense", "x");
+        l.set_profile("status", "  ");
+        assert!(l.profile.is_empty());
+        l.set_profile("url", &"x".repeat(500));
+        assert_eq!(l.profile[0].1.len(), 400);
+        let back = Lists::parse("profile=display-name\tAlice A.\nprofile=bogus\tx\nprofile=nokey\n");
+        assert_eq!(back.profile, vec![("display-name".to_owned(), "Alice A.".to_owned())]);
     }
 
     #[test]
