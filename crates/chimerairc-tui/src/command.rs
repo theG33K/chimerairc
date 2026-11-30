@@ -29,6 +29,11 @@ pub enum Command {
     List(Option<String>),
     Names(Option<String>),
     Invite(String, Option<String>),
+    Highlight(String),
+    Ignore(String),
+    Unignore(String),
+    Buddy(String),
+    Bell(Option<String>),
     Raw(String),
     Close,
     Clear,
@@ -195,6 +200,11 @@ pub fn parse(line: &str) -> Command {
             }
             Command::Invite(n.to_owned(), opt(ch))
         }
+        "highlight" | "highlights" | "hl" => Command::Highlight(args.to_owned()),
+        "ignore" | "ignores" => Command::Ignore(args.to_owned()),
+        "unignore" => Command::Unignore(args.to_owned()),
+        "buddy" | "buddies" | "notify" => Command::Buddy(args.to_owned()),
+        "bell" => Command::Bell(opt(args)),
         "raw" | "quote" => {
             if let Some(b) = need(!args.is_empty(), "/raw <line>") {
                 return b;
@@ -277,6 +287,14 @@ mod tests {
         assert_eq!(parse("/win 3"), Command::Window(3));
         assert_eq!(parse("/raw PING x"), Command::Raw("PING x".into()));
         assert_eq!(parse("/CLOSE"), Command::Close);
+        assert_eq!(parse("/highlight add -w bob"), Command::Highlight("add -w bob".into()));
+        assert_eq!(parse("/hl"), Command::Highlight(String::new()));
+        assert_eq!(parse("/highlights"), Command::Highlight(String::new()));
+        assert_eq!(parse("/ignores"), Command::Ignore(String::new()));
+        assert_eq!(parse("/ignore troll -notice"), Command::Ignore("troll -notice".into()));
+        assert_eq!(parse("/unignore 2"), Command::Unignore("2".into()));
+        assert_eq!(parse("/buddy add alice"), Command::Buddy("add alice".into()));
+        assert_eq!(parse("/bell on"), Command::Bell(Some("on".into())));
         bad("/win");
         bad("/win 0");
         bad("/frobnicate");

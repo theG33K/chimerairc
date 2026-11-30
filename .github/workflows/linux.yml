@@ -21,6 +21,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Test the engine and the terminal client
-        run: cargo test -p chimerairc-proto -p chimerairc-core -p chimerairc-tui
+        run: cargo test -p chimerairc-proto -p chimerairc-core -p chimerairc-lists -p chimerairc-tui
       - name: Build the terminal client
         run: cargo build --release -p chimerairc-tui

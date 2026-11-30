@@ -1,6 +1,7 @@
 //! Settings, read from `~/.config/chimerairc/tui.ini` (or `$XDG_CONFIG_HOME/chimerairc/tui.ini`).
 //!
 //! ```text
+//! bell=1
 //! nick=howard
 //! user=howard
 //! realname=Howard
@@ -27,6 +28,8 @@ pub struct Settings {
     pub user: String,
     pub realname: String,
     pub quit_msg: String,
+    /// Ring the terminal bell when a highlight, a private message or our nick turns up (`/bell on|off` to change it).
+    pub bell: bool,
     pub connects: Vec<Connect>,
 }
 
@@ -43,7 +46,7 @@ fn default_nick() -> String {
 impl Default for Settings {
     fn default() -> Settings {
         let nick = default_nick();
-        Settings { user: nick.clone(), nick, realname: "ChimeraIRC".into(), quit_msg: "ChimeraIRC".into(), connects: Vec::new() }
+        Settings { user: nick.clone(), nick, realname: "ChimeraIRC".into(), quit_msg: "ChimeraIRC".into(), bell: false, connects: Vec::new() }
     }
 }
 
@@ -68,6 +71,7 @@ impl Settings {
                 }
                 "realname" if !v.is_empty() => s.realname = v.to_owned(),
                 "quit_msg" => s.quit_msg = v.to_owned(),
+                "bell" => s.bell = matches!(v, "1" | "on" | "yes" | "true"),
                 "connect" => s.connects.extend(parse_connect(v)),
                 _ => {}
             }
@@ -76,17 +80,22 @@ impl Settings {
     }
 
     pub fn path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))?;
-        Some(base.join("chimerairc").join("tui.ini"))
+        dir().map(|d| d.join("tui.ini"))
     }
 
     pub fn load() -> Settings {
         Settings::path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Settings::parse(&t)).unwrap_or_default()
     }
+}
+
+/// The folder of the settings: `$XDG_CONFIG_HOME/chimerairc`, else `~/.config/chimerairc` (`%AppData%` on Windows).
+pub fn dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))?;
+    Some(base.join("chimerairc"))
 }
 
 fn valid_word(v: &str) -> bool {

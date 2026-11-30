@@ -207,6 +207,7 @@ name = "chimerairc"
 version = "0.1.9"
 dependencies = [
  "chimerairc-core",
+ "chimerairc-lists",
  "chimerairc-proto",
  "embed-resource",
  "mlua",
@@ -231,6 +232,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimerairc-lists"
+version = "0.1.9"
+dependencies = [
+ "chimerairc-core",
+ "chimerairc-proto",
+ "regex",
+]
+
+[[package]]
 name = "chimerairc-proto"
 version = "0.1.9"
 
@@ -239,6 +249,7 @@ name = "chimerairc-tui"
 version = "0.1.9"
 dependencies = [
  "chimerairc-core",
+ "chimerairc-lists",
  "chimerairc-proto",
  "libc",
  "ratatui",

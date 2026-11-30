@@ -1,44 +1,74 @@
 //! Small text helpers: word wrapping for the screen, cutting long messages for the wire, hiding passwords.
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
-/// Wrap `text` to rows at most `width` columns wide, breaking at spaces (and inside words that are too long).
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
+/// Wrap styled text to rows at most `width` columns wide, breaking at spaces (and inside words that are too long).
+/// A row is a list of runs; each keeps the style of the text it came from.
+pub fn wrap_styled<S: Clone>(runs: &[(String, S)], width: usize) -> Vec<Vec<(String, S)>> {
     let width = width.max(1);
-    let mut rows = Vec::new();
-    let mut cur = String::new();
+    let mut rows: Vec<Vec<(char, usize)>> = Vec::new();
+    let mut cur: Vec<(char, usize)> = Vec::new();
     let mut cw = 0usize;
-    for word in text.split(' ') {
-        let ww = word.width();
-        let sep = usize::from(!cur.is_empty());
-        if cw + sep + ww <= width {
-            if sep == 1 {
-                cur.push(' ');
-            }
-            cur.push_str(word);
-            cw += sep + ww;
-        } else if ww <= width {
-            rows.push(std::mem::take(&mut cur));
-            cur.push_str(word);
-            cw = ww;
-        } else {
-            if !cur.is_empty() {
-                rows.push(std::mem::take(&mut cur));
-                cw = 0;
-            }
-            for ch in word.chars() {
-                let w = ch.width().unwrap_or(0);
-                if cw + w > width {
+    let mut last_space: Option<usize> = None;
+    let row_width = |r: &[(char, usize)]| r.iter().map(|(c, _)| c.width().unwrap_or(0)).sum::<usize>();
+    for (ri, (text, _)) in runs.iter().enumerate() {
+        for ch in text.chars() {
+            let ch = if ch == '\t' { ' ' } else { ch };
+            let w = ch.width().unwrap_or(0);
+            if cw + w > width {
+                if ch == ' ' {
+                    // the space would be the first thing on the next row: let it go
                     rows.push(std::mem::take(&mut cur));
                     cw = 0;
+                    last_space = None;
+                    continue;
                 }
-                cur.push(ch);
-                cw += w;
+                match last_space {
+                    Some(i) => {
+                        let rest = cur.split_off(i + 1);
+                        cur.pop(); // the space the row was broken at
+                        rows.push(std::mem::replace(&mut cur, rest));
+                        cw = row_width(&cur);
+                    }
+                    None => {
+                        rows.push(std::mem::take(&mut cur));
+                        cw = 0;
+                    }
+                }
+                last_space = None;
             }
+            if ch == ' ' {
+                if cur.is_empty() && !rows.is_empty() {
+                    continue; // no space at the start of a continuation row
+                }
+                last_space = Some(cur.len());
+            }
+            cur.push((ch, ri));
+            cw += w;
         }
     }
     rows.push(cur);
-    rows
+    rows.into_iter()
+        .map(|row| {
+            let mut out: Vec<(String, S)> = Vec::new();
+            let mut last: Option<usize> = None;
+            for (ch, ri) in row {
+                if last == Some(ri) {
+                    out.last_mut().expect("a run was started").0.push(ch);
+                } else {
+                    out.push((ch.to_string(), runs[ri].1.clone()));
+                    last = Some(ri);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Wrap plain `text` (see [`wrap_styled`]).
+#[cfg(test)]
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_styled(&[(text.to_owned(), ())], width).into_iter().map(|row| row.into_iter().map(|(t, _)| t).collect()).collect()
 }
 
 /// Cut `text` into pieces of at most `max` bytes, at spaces where there are any and never inside a character.
@@ -87,6 +117,18 @@ mod tests {
         assert_eq!(wrap("short", 10), ["short"]);
         assert_eq!(wrap("", 10), [""]);
         assert_eq!(wrap("a b c d", 3), ["a b", "c d"]);
+    }
+
+    #[test]
+    fn styled_runs_keep_their_styles_across_rows() {
+        let runs = vec![("hello ".to_owned(), 1), ("wonderful ".to_owned(), 2), ("world".to_owned(), 3)];
+        let rows = wrap_styled(&runs, 12);
+        let plain: Vec<String> = rows.iter().map(|r| r.iter().map(|(t, _)| t.as_str()).collect()).collect();
+        assert_eq!(plain, ["hello", "wonderful", "world"]);
+        assert_eq!(rows[1], vec![("wonderful".to_owned(), 2)]);
+        let rows = wrap_styled(&[("aaa ".to_owned(), 'a'), ("bbb ccc".to_owned(), 'b')], 7);
+        assert_eq!(rows[0], vec![("aaa ".to_owned(), 'a'), ("bbb".to_owned(), 'b')], "one row holds both styles");
+        assert_eq!(rows[1], vec![("ccc".to_owned(), 'b')]);
     }
 
     #[test]

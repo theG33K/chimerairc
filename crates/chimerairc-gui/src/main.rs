@@ -21,18 +21,18 @@ mod favdialog;
 mod favorites;
 #[cfg(windows)]
 mod chanwin;
-mod highlight;
+use chimerairc_lists::highlight;
 mod history;
 #[cfg(windows)]
 mod igndialog;
-mod ignorelist;
+use chimerairc_lists::ignorelist;
 mod logger;
 #[cfg(windows)]
 mod hldialog;
 mod complete;
 mod layouts;
 mod servers;
-mod buddies;
+use chimerairc_lists::buddies;
 mod capsfmt;
 mod about;
 mod alias;

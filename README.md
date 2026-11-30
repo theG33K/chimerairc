@@ -169,8 +169,9 @@ To make the installer and the portable ZIP (into `dist\`), see [`packaging/READM
 ## 🐧 Terminal version (Linux, in progress)
 
 `chimerairc-tui` is a text-mode client on the same engine, for Linux and other terminals (it also runs in Windows Terminal).
-It is early: connecting with TLS, channel and private windows, a nick list with ranks, scrollback, history, Tab completion
-and the everyday commands. DCC, scripting, sounds, SASL and most settings are not there yet.
+It is early: connecting with TLS, channel and private windows, a nick list with ranks, scrollback, history, Tab completion,
+IRC colours and the everyday commands, plus highlights, an ignore list and a buddy list that work as in the Windows program.
+DCC, scripting, sounds, SASL and most settings are not there yet.
 
 ```sh
 cargo run -p chimerairc-tui -- irc.libera.chat --nick yourname --join '#rust'
@@ -181,7 +182,12 @@ On Linux, `rust-toolchain.toml` pins the Windows toolchain; if rustup tries to i
 <kbd>Ctrl</kbd>+<kbd>P</kbd>/<kbd>Ctrl</kbd>+<kbd>N</kbd> or <kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd> switch windows,
 <kbd>F2</kbd>/<kbd>F3</kbd> hide the window and nick lists, <kbd>Ctrl</kbd>+<kbd>Q</kbd> quits. Settings go in
 `~/.config/chimerairc/tui.ini`: `nick=`, `user=`, `realname=`, `quit_msg=` and one `connect=host port tls|plain #chan,#chan`
-line for each network to join at start.
+line for each network to join at start, and `bell=1` to ring the terminal bell for highlights, private messages and buddies.
+
+`/highlight add [-r] [-c] [-w] [-l] [-color red] [-in #a,#b] [-sound off] <word>`, `/ignore <nick|mask> [-msg] [-notice] [-ctcp] [-net host] [-in #a,#b]`
+and `/buddy add <nick> [group]` change the lists (each command alone lists them, `del` removes). They are kept in
+`~/.config/chimerairc/lists.ini` in the same line format as the Windows program's `settings.ini`, so lines can be copied
+between the two.
 
 ## 🗂️ Project layout
 
@@ -189,6 +195,7 @@ line for each network to join at start.
 |---|---|
 | `crates/chimerairc-proto` | IRC wire protocol: message parse/encode, IRCv3 tags, CTCP. No I/O. |
 | `crates/chimerairc-core` | Client engine: sans-IO `Session` (CAP, SASL, ISUPPORT, channel state), the TLS transport, DCC, port mapping. |
+| `crates/chimerairc-lists` | Highlight rules, the ignore list and the buddy list, with their settings-file lines. Shared by both programs. |
 | `crates/chimerairc-gui` | The native Win32 program (`chimerairc.exe`). |
 | `crates/chimerairc-tui` | The terminal program (`chimerairc-tui`), built on the same engine. |
 | `packaging/` | Installer (WiX), portable ZIP and icon scripts. |

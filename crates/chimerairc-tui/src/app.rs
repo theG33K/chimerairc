@@ -4,9 +4,15 @@
 use crate::command::{self, Command, ServerSpec};
 use crate::config::Settings;
 use crate::input::Input;
+use crate::listcmd::{self, Change};
+use crate::lists::Lists;
 use crate::{clock, text};
-use chimerairc_core::{ChatKind, Event};
+use chimerairc_core::{ChatKind, Event, IgnoreRule};
+use chimerairc_lists::buddies;
+use chimerairc_lists::highlight::{self, Marks, Place};
+use chimerairc_lists::ignorelist;
 use chimerairc_proto::{format, Message, Source};
+use std::collections::HashSet;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub type NetId = u32;
@@ -44,6 +50,29 @@ pub struct Line {
     pub mention: bool,
     /// Written by us.
     pub mine: bool,
+    /// The text with its formatting and highlights (empty: use `text`).
+    pub spans: Vec<format::Span>,
+    /// The colour of the whole line, from a whole-line highlight.
+    pub color: Option<format::Rgb>,
+    /// A highlight rule matched (it colours the line itself, so the line is not drawn as a plain mention).
+    pub hit: bool,
+}
+
+impl Line {
+    pub fn new(time: String, kind: LineKind, nick: String, text: String, mention: bool, mine: bool) -> Line {
+        Line { time, kind, nick, text, mention, mine, spans: Vec::new(), color: None, hit: false }
+    }
+}
+
+/// A message's text ready to show: formatting parsed, highlights found.
+struct Styled {
+    plain: String,
+    spans: Vec<format::Span>,
+    color: Option<format::Rgb>,
+    /// A highlight rule matched.
+    hit: bool,
+    /// The sound named by the rule (`off` silences the bell).
+    sound: String,
 }
 
 pub struct Buffer {
@@ -90,13 +119,23 @@ pub struct Net {
     pub echo: bool,
     /// Channels to join once registered.
     pub join: Vec<String>,
+    /// Buddies known to be online here (lower case).
+    pub online: HashSet<String>,
 }
 
 /// What the program has to do in the world outside, in the order it was asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Out {
-    Connect { net: NetId, host: String, port: u16, tls: bool, nick: String, user: String, realname: String },
+    Connect { net: NetId, host: String, port: u16, tls: bool, nick: String, user: String, realname: String, ignores: Vec<IgnoreRule>, watch: Vec<String> },
     Send(NetId, Message),
+    /// New ignore rules for every live connection.
+    SetIgnores(Vec<IgnoreRule>),
+    /// The nicks to watch on every live connection.
+    Watch(Vec<String>),
+    /// Write the lists to their file.
+    SaveLists(Lists),
+    /// Ring the terminal bell.
+    Bell,
     Quit(NetId, Option<String>),
     Exit,
 }
@@ -109,6 +148,7 @@ pub struct App {
     pub show_nicks: bool,
     pub show_buffers: bool,
     pub settings: Settings,
+    pub lists: Lists,
     /// Rows of the chat area at the last draw (the size of a page).
     pub page: usize,
     out: Vec<Out>,
@@ -141,12 +181,13 @@ pub const HELP: &[&str] = &[
     "Commands: /server host[:port] [-plain]  /join #chan  /part  /msg nick text  /query nick  /me text  /nick new",
     "          /topic [text]  /kick nick  /mode ...  /whois nick  /away [why]  /list  /names  /invite nick",
     "          /raw line  /close  /clear  /window n  /disconnect  /quit [message]",
+    "Lists:    /highlight [add|del]  /ignore [nick|mask]  /unignore  /buddy [add|del]  /bell [on|off]   (each shows its own usage)",
     "Keys: Tab complete   PgUp/PgDn scroll   Ctrl-P/Ctrl-N or Alt-Left/Alt-Right switch window   Alt-1..9 window n",
     "      F2 window list   F3 nick list   F11/F12 scroll the nick list   Ctrl-Q quit   Up/Down history   Ctrl-W/U/K delete word/before/after",
 ];
 
 impl App {
-    pub fn new(settings: Settings) -> App {
+    pub fn new(settings: Settings, lists: Lists) -> App {
         let mut app = App {
             nets: Vec::new(),
             bufs: vec![Buffer::new(0, Kind::Status, "chimerairc")],
@@ -155,6 +196,7 @@ impl App {
             show_nicks: true,
             show_buffers: true,
             settings,
+            lists,
             page: 10,
             out: Vec::new(),
             next_net: 1,
@@ -237,7 +279,7 @@ impl App {
     }
 
     fn line(&mut self, idx: usize, kind: LineKind, text: &str) {
-        self.push(idx, Line { time: clock::now_hhmm(), kind, nick: String::new(), text: format::strip(text), mention: false, mine: false });
+        self.push(idx, Line::new(clock::now_hhmm(), kind, String::new(), format::strip(text), false, false));
     }
 
     fn status_line(&mut self, net: NetId, kind: LineKind, text: &str) {
@@ -264,7 +306,7 @@ impl App {
             None => {
                 let id = self.next_net;
                 self.next_net += 1;
-                self.nets.push(Net { id, host: String::new(), port: 0, tls: true, nick: self.settings.nick.clone(), state: NetState::Idle, echo: false, join: Vec::new() });
+                self.nets.push(Net { id, host: String::new(), port: 0, tls: true, nick: self.settings.nick.clone(), state: NetState::Idle, echo: false, join: Vec::new(), online: HashSet::new() });
                 let at = self.bufs.len();
                 self.bufs.insert(at, Buffer::new(id, Kind::Status, &spec.host));
                 id
@@ -279,12 +321,14 @@ impl App {
             n.state = NetState::Connecting;
             n.echo = false;
             n.join = join;
+            n.online.clear();
         }
         let status = self.status_of(id);
         self.bufs[status].name = spec.host.clone();
         self.select(status);
         self.line(status, LineKind::Info, &format!("Connecting to {}:{} ({})...", spec.host, spec.port, if spec.tls { "TLS" } else { "plaintext" }));
-        self.out.push(Out::Connect { net: id, host: spec.host, port: spec.port, tls: spec.tls, nick, user, realname });
+        let (ignores, watch) = (ignorelist::rules(&self.lists.ignores), buddies::nicks(&self.lists.buddies));
+        self.out.push(Out::Connect { net: id, host: spec.host, port: spec.port, tls: spec.tls, nick, user, realname, ignores, watch });
     }
 
     /// The networks of the settings file.
@@ -334,8 +378,10 @@ impl App {
                         ChatKind::Action => LineKind::Action,
                     };
                     let time = l.time.as_deref().and_then(clock::iso_to_hhmm).unwrap_or_default();
-                    let text = format::strip(&l.text);
-                    self.push(idx, Line { time, kind, nick: l.source.name.clone(), text, mention: false, mine: same(&l.source.name, &me) });
+                    let st = self.styled(&l.text, Place::Private, false);
+                    let mut line = Line::new(time, kind, l.source.name.clone(), st.plain, false, same(&l.source.name, &me));
+                    line.spans = st.spans;
+                    self.push(idx, line);
                 }
             }
             Event::Ctcp { source, ctcp, reply, .. } => {
@@ -513,6 +559,7 @@ impl App {
             Event::Disconnected { reason } => {
                 if let Some(n) = self.net_mut(id) {
                     n.state = NetState::Offline;
+                    n.online.clear();
                 }
                 let line = format!("Disconnected: {reason}");
                 for i in 0..self.bufs.len() {
@@ -534,8 +581,30 @@ impl App {
             | Event::ReadMarker { .. }
             | Event::Label { .. }
             | Event::Typing { .. }
-            | Event::NamesDone { .. }
-            | Event::Presence { .. } => {}
+            | Event::NamesDone { .. } => {}
+            Event::Presence { nick, online, announce, .. } => {
+                let key = nick.to_lowercase();
+                let host = self.net_mut(id).map(|n| {
+                    if online {
+                        n.online.insert(key);
+                    } else {
+                        n.online.remove(&key);
+                    }
+                    n.host.clone()
+                });
+                if announce {
+                    let text = format!("{nick} is {} ({})", if online { "online" } else { "offline" }, host.unwrap_or_default());
+                    let kind = if online { LineKind::Join } else { LineKind::Part };
+                    let status = self.status_of(id);
+                    self.line(status, kind, &text);
+                    if self.bufs[self.active].net == id && self.active != status {
+                        self.here(kind, &text);
+                    }
+                    if online && self.settings.bell {
+                        self.out.push(Out::Bell);
+                    }
+                }
+            }
         }
     }
 
@@ -567,15 +636,56 @@ impl App {
         } else {
             self.ensure(id, Kind::Query, &source.name)
         };
-        let plain = format::strip(text);
-        let mention = !from_me && (!is_channel(target) && kind != ChatKind::Notice || mentions(&plain, me));
+        let here = if is_channel(target) { Place::Channel(target) } else { Place::Private };
+        let st = self.styled(text, here, !from_me);
+        let plain = st.plain.clone();
+        let mention = !from_me && (!is_channel(target) && kind != ChatKind::Notice || mentions(&plain, me) || st.hit);
         let line_kind = match kind {
             ChatKind::Message => LineKind::Chat,
             ChatKind::Notice => LineKind::Notice,
             ChatKind::Action => LineKind::Action,
         };
         let time = time.and_then(clock::iso_to_hhmm).unwrap_or_else(clock::now_hhmm);
-        self.push(idx, Line { time, kind: line_kind, nick: source.name.clone(), text: plain, mention, mine: from_me });
+        let mut line = Line::new(time, line_kind, source.name.clone(), plain, mention, from_me);
+        line.spans = st.spans;
+        line.color = st.color;
+        line.hit = st.hit;
+        self.push(idx, line);
+        if mention && self.settings.bell && st.sound != "off" {
+            self.out.push(Out::Bell);
+        }
+    }
+
+    /// Say something went wrong, in the window being looked at.
+    pub fn error(&mut self, text: &str) {
+        self.here(LineKind::Error, text);
+    }
+
+    /// A message's text with its formatting, and (when `scan`) the highlight rules applied to it.
+    fn styled(&self, raw: &str, here: Place, scan: bool) -> Styled {
+        let plain = format::strip(raw);
+        let marks = if scan && !self.lists.highlights.is_empty() { highlight::scan(&plain, &self.lists.highlights, here) } else { Marks::default() };
+        let spans = highlight::apply(format::parse(raw), &marks);
+        Styled { plain, spans, color: marks.line, hit: !marks.is_empty(), sound: marks.sound }
+    }
+
+    /// Show what a list command said, and pass the change on to the servers and the file.
+    fn finish_list(&mut self, result: Result<listcmd::Done, String>) {
+        match result {
+            Err(e) => self.here(LineKind::Error, &e),
+            Ok(d) => {
+                for l in &d.lines {
+                    self.here(LineKind::Info, l);
+                }
+                match d.change {
+                    Change::Nothing => return,
+                    Change::Highlights => {}
+                    Change::Ignores => self.out.push(Out::SetIgnores(ignorelist::rules(&self.lists.ignores))),
+                    Change::Buddies => self.out.push(Out::Watch(buddies::nicks(&self.lists.buddies))),
+                }
+                self.out.push(Out::SaveLists(self.lists.clone()));
+            }
+        }
     }
 
     // ---- keys ----------------------------------------------------------------------------------------------------
@@ -689,7 +799,7 @@ impl App {
                 self.ensure(net, Kind::Query, target)
             };
             let kind = if action { LineKind::Action } else if notice { LineKind::Notice } else { LineKind::Chat };
-            self.push(idx, Line { time: clock::now_hhmm(), kind, nick, text: shown, mention: false, mine: true });
+            self.push(idx, Line::new(clock::now_hhmm(), kind, nick, format::strip(&shown), false, true));
         }
     }
 
@@ -843,6 +953,39 @@ impl App {
                     _ => {}
                 }
             }
+            Command::Highlight(args) => {
+                let r = listcmd::highlight(&mut self.lists, &args);
+                self.finish_list(r);
+            }
+            Command::Ignore(args) => {
+                let r = listcmd::ignore(&mut self.lists, &args);
+                self.finish_list(r);
+            }
+            Command::Unignore(args) => {
+                let r = listcmd::unignore(&mut self.lists, &args);
+                self.finish_list(r);
+            }
+            Command::Buddy(args) => {
+                let nets = &self.nets;
+                let online = |nick: &str| nets.iter().filter(|n| n.online.contains(&nick.to_lowercase())).map(|n| n.host.clone()).collect::<Vec<_>>();
+                let r = listcmd::buddy(&mut self.lists, &args, &online);
+                self.finish_list(r);
+            }
+            Command::Bell(arg) => match arg.as_deref() {
+                None => {
+                    let on = self.settings.bell;
+                    self.here(LineKind::Info, &format!("The bell is {}. /bell on or /bell off changes it.", if on { "on" } else { "off" }));
+                }
+                Some("on") => {
+                    self.settings.bell = true;
+                    self.here(LineKind::Info, "The terminal bell will ring for highlights, private messages and buddies.");
+                }
+                Some("off") => {
+                    self.settings.bell = false;
+                    self.here(LineKind::Info, "The bell is off.");
+                }
+                Some(_) => self.here(LineKind::Error, "Usage: /bell [on|off]"),
+            },
             Command::Raw(line) => {
                 if let Some(id) = self.online() {
                     match Message::parse(&line) {
@@ -896,7 +1039,7 @@ mod tests {
         let mut s = Settings::default();
         s.nick = "me".into();
         s.user = "me".into();
-        App::new(s)
+        App::new(s, Lists::default())
     }
 
     fn src(s: &str) -> Source {
@@ -1190,6 +1333,108 @@ mod tests {
         a.settings.quit_msg = "Bye".into();
         a.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         assert_eq!(a.take_out(), vec![Out::Quit(1, Some("Bye".into())), Out::Exit]);
+    }
+
+    fn in_rust(a: &mut App) {
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        a.take_out();
+    }
+
+    #[test]
+    fn a_highlight_marks_the_window_colours_the_text_and_can_ring_the_bell() {
+        let mut a = online();
+        in_rust(&mut a);
+        type_line(&mut a, "/highlight add -color teal needle");
+        let out = a.take_out();
+        assert!(out.iter().any(|o| matches!(o, Out::SaveLists(l) if l.highlights.len() == 1)), "the rule is saved");
+        a.select(0);
+        a.on_net(1, chat("bob!b@h", "#rust", "look at this needle here"));
+        let rust = a.find(1, "#rust").unwrap();
+        assert!(a.bufs[rust].mention, "a rule counts like a mention for the window list");
+        let line = a.bufs[rust].lines.last().unwrap();
+        assert!(line.hit && !line.spans.is_empty());
+        assert!(line.spans.iter().any(|s| s.text == "needle" && s.style.fg.is_some()), "the word has the rule's colour: {:?}", line.spans);
+        assert!(!a.take_out().contains(&Out::Bell), "no bell while it is off");
+        type_line(&mut a, "/bell on");
+        a.on_net(1, chat("bob!b@h", "#rust", "another needle"));
+        assert!(a.take_out().contains(&Out::Bell));
+        // a rule that is silent does not ring, and our own lines are never highlighted
+        type_line(&mut a, "/highlight add -sound off quiet");
+        a.take_out();
+        a.on_net(1, chat("bob!b@h", "#rust", "so quiet"));
+        assert!(!a.take_out().contains(&Out::Bell));
+        a.on_net(1, chat("me!me@h", "#rust", "my needle"));
+        assert!(!a.bufs[rust].lines.last().unwrap().hit);
+        // a rule that is limited to another channel does nothing here
+        type_line(&mut a, "/highlight add -in #other elsewhere");
+        a.on_net(1, chat("bob!b@h", "#rust", "elsewhere"));
+        assert!(!a.bufs[rust].lines.last().unwrap().hit);
+    }
+
+    #[test]
+    fn ignoring_someone_tells_every_connection_and_new_ones() {
+        let mut a = online();
+        a.take_out();
+        type_line(&mut a, "/ignore troll -notice");
+        let out = a.take_out();
+        let rules = out.iter().find_map(|o| if let Out::SetIgnores(r) = o { Some(r.clone()) } else { None }).expect("the connections are told");
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].notices && !rules[0].messages);
+        assert!(out.iter().any(|o| matches!(o, Out::SaveLists(l) if l.ignores.len() == 1)));
+        // a connection made now starts with the rules, and with the buddies
+        type_line(&mut a, "/buddy add alice");
+        a.take_out();
+        a.connect(ServerSpec { host: "two.test".into(), port: 6697, tls: true }, vec![]);
+        match &a.take_out()[0] {
+            Out::Connect { ignores, watch, .. } => {
+                assert_eq!(ignores.len(), 1);
+                assert_eq!(watch, &["alice".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        type_line(&mut a, "/unignore troll");
+        assert!(a.take_out().iter().any(|o| matches!(o, Out::SetIgnores(r) if r.is_empty())));
+    }
+
+    #[test]
+    fn buddies_are_watched_announced_and_listed() {
+        let mut a = online();
+        a.take_out();
+        type_line(&mut a, "/buddy add alice Work");
+        assert!(a.take_out().iter().any(|o| matches!(o, Out::Watch(n) if n == &["alice".to_string()])));
+        // the first report after connecting is not announced, a change is
+        a.on_net(1, Event::Presence { nick: "Alice".into(), online: true, mask: None, announce: false });
+        let status = a.status_of(1);
+        assert!(!texts(&a, status).iter().any(|t| t.contains("Alice is")));
+        type_line(&mut a, "/buddy");
+        assert!(texts(&a, a.active).iter().any(|t| t.contains("alice [Work]: online on irc.test")), "{:?}", texts(&a, a.active));
+        a.on_net(1, Event::Presence { nick: "Alice".into(), online: false, mask: None, announce: true });
+        assert!(texts(&a, status).iter().any(|t| t == "Alice is offline (irc.test)"));
+        type_line(&mut a, "/buddy");
+        assert!(texts(&a, a.active).iter().any(|t| t.contains("alice [Work]: offline")));
+        // coming online while looking at another window of that network says so there too
+        in_rust(&mut a);
+        type_line(&mut a, "/bell on");
+        a.take_out();
+        a.on_net(1, Event::Presence { nick: "alice".into(), online: true, mask: None, announce: true });
+        assert_eq!(texts(&a, a.active).last().unwrap(), "alice is online (irc.test)");
+        assert!(a.take_out().contains(&Out::Bell));
+        // a disconnect forgets who was online
+        a.on_net(1, Event::Disconnected { reason: "gone".into() });
+        assert!(a.net(1).unwrap().online.is_empty());
+    }
+
+    #[test]
+    fn list_commands_report_mistakes_in_the_window() {
+        let mut a = online();
+        a.take_out();
+        type_line(&mut a, "/highlight add -r (broken");
+        assert_eq!(a.active_buf().lines.last().unwrap().kind, LineKind::Error);
+        type_line(&mut a, "/ignore del 4");
+        assert!(a.active_buf().lines.last().unwrap().text.contains("no number 4"));
+        type_line(&mut a, "/bell maybe");
+        assert!(a.active_buf().lines.last().unwrap().text.contains("Usage"));
+        assert!(a.take_out().is_empty(), "a mistake changes and saves nothing");
     }
 
     #[test]

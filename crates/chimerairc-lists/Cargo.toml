@@ -1,0 +1,12 @@
+[package]
+name = "chimerairc-lists"
+description = "ChimeraIRC highlight rules, ignore list and buddy list (shared by the Windows and terminal programs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chimerairc-proto = { path = "../chimerairc-proto" }
+chimerairc-core = { path = "../chimerairc-core" }
+regex = "1.13.2"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/chimerairc-proto", "crates/chimerairc-core", "crates/chimerairc-gui", "crates/chimerairc-tui"]
+members = ["crates/chimerairc-proto", "crates/chimerairc-core", "crates/chimerairc-lists", "crates/chimerairc-gui", "crates/chimerairc-tui"]
 exclude = ["hydrairc"]
 
 [workspace.package]

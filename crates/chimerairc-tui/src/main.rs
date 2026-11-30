@@ -8,6 +8,8 @@ mod clock;
 mod command;
 mod config;
 mod input;
+mod listcmd;
+mod lists;
 mod text;
 mod ui;
 
@@ -16,7 +18,7 @@ use chimerairc_core::{net, Config, Event};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEvent, KeyEventKind};
 use ratatui::crossterm::execute;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -94,7 +96,7 @@ fn main() -> io::Result<()> {
     if let Some(u) = args.user.filter(|n| !n.is_empty() && !n.contains(char::is_whitespace)) {
         settings.user = u;
     }
-    let mut app = App::new(settings);
+    let mut app = App::new(settings, lists::Lists::load());
     // a server on the command line replaces the ones in the settings file
     let from_command_line = match &args.host {
         Some(h) => match command::parse(&format!("/server {h}{}", if args.plain { " -plain" } else { "" })) {
@@ -180,16 +182,20 @@ fn serve(app: &mut App, rt: &tokio::runtime::Runtime, tx: &mpsc::UnboundedSender
     let mut exit = false;
     for out in app.take_out() {
         match out {
-            Out::Connect { net: id, host, port, tls, nick, user, realname } => {
+            Out::Connect { net: id, host, port, tls, nick, user, realname, ignores, watch } => {
                 let mut cfg = Config::new(&host, &nick);
                 cfg.port = port;
                 cfg.tls = tls;
                 cfg.user = user;
                 cfg.realname = realname;
+                cfg.ignores = ignores;
                 let (client, mut events) = {
                     let _guard = rt.enter();
                     net::spawn(cfg)
                 };
+                if !watch.is_empty() {
+                    client.watch(watch);
+                }
                 clients.insert(id, client);
                 let tx = tx.clone();
                 rt.spawn(async move {
@@ -204,6 +210,24 @@ fn serve(app: &mut App, rt: &tokio::runtime::Runtime, tx: &mpsc::UnboundedSender
                 if let Some(c) = clients.get(&id) {
                     c.send(m);
                 }
+            }
+            Out::SetIgnores(rules) => {
+                for c in clients.values() {
+                    c.set_ignores(rules.clone());
+                }
+            }
+            Out::Watch(nicks) => {
+                for c in clients.values() {
+                    c.watch(nicks.clone());
+                }
+            }
+            Out::SaveLists(l) => {
+                if let Err(e) = l.save() {
+                    app.error(&format!("The lists could not be saved: {e}"));
+                }
+            }
+            Out::Bell => {
+                let _ = io::stdout().write_all(b"").and_then(|()| io::stdout().flush());
             }
             Out::Quit(id, why) => {
                 if let Some(c) = clients.get(&id) {

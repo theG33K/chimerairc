@@ -3,11 +3,14 @@
 
 use crate::app::{App, Buffer, Kind, Line, LineKind, NetState};
 use crate::text;
+use chimerairc_lists::buddies::{self, Buddy};
+use chimerairc_proto::format as irc;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line as RLine, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
+use std::sync::OnceLock;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// The colour of the bars' rules and of the chosen window.
@@ -49,46 +52,111 @@ fn rank_color(sym: &str) -> Color {
     }
 }
 
+/// The nearest colour the terminal can show: the exact one where it does true colour, else the closest of the 256.
+fn color(c: irc::Rgb) -> Color {
+    static TRUE_COLOR: OnceLock<bool> = OnceLock::new();
+    let truecolor = *TRUE_COLOR.get_or_init(|| std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit"));
+    if truecolor {
+        Color::Rgb(c.0, c.1, c.2)
+    } else {
+        Color::Indexed(nearest_256(c))
+    }
+}
+
+/// The index in the 256-colour palette (the 6x6x6 cube or the grey ramp) closest to `c`.
+fn nearest_256(c: irc::Rgb) -> u8 {
+    const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
+    let near = |v: u8| LEVELS.iter().enumerate().min_by_key(|(_, l)| (i32::from(v) - **l).abs()).map_or(0, |(i, _)| i);
+    let (r, g, b) = (near(c.0), near(c.1), near(c.2));
+    let cube = (16 + 36 * r + 6 * g + b) as u8;
+    let cube_rgb = (LEVELS[r], LEVELS[g], LEVELS[b]);
+    let grey = ((i32::from(c.0) + i32::from(c.1) + i32::from(c.2)) / 3 - 8).clamp(0, 230) / 10;
+    let grey_level = 8 + grey * 10;
+    let dist = |p: (i32, i32, i32)| (p.0 - i32::from(c.0)).pow(2) + (p.1 - i32::from(c.1)).pow(2) + (p.2 - i32::from(c.2)).pow(2);
+    if dist((grey_level, grey_level, grey_level)) < dist(cube_rgb) {
+        (232 + grey) as u8
+    } else {
+        cube
+    }
+}
+
+/// `base` with what an IRC style (colours, bold, ...) adds to it.
+fn span_style(base: Style, s: &irc::Style) -> Style {
+    let mut st = base;
+    // black on a dark terminal cannot be read, so a very dark text colour is left to the terminal
+    if let Some(fg) = s.fg.filter(|c| u16::from(c.0) + u16::from(c.1) + u16::from(c.2) > 90 || s.bg.is_some()) {
+        st = st.fg(color(fg));
+    }
+    if let Some(bg) = s.bg {
+        st = st.bg(color(bg));
+    }
+    for (on, m) in [(s.bold, Modifier::BOLD), (s.italic, Modifier::ITALIC), (s.underline, Modifier::UNDERLINED), (s.strike, Modifier::CROSSED_OUT), (s.reverse, Modifier::REVERSED)] {
+        if on {
+            st = st.add_modifier(m);
+        }
+    }
+    st
+}
+
 /// A line split into what goes in the nick column and what goes in the text column.
 struct Parts {
     label: String,
     label_style: Style,
-    text: String,
-    text_style: Style,
+    runs: Vec<(String, Style)>,
+}
+
+/// What the nick column of a line says.
+fn label_of(l: &Line) -> String {
+    match l.kind {
+        LineKind::Chat => l.nick.clone(),
+        LineKind::Action => "*".into(),
+        LineKind::Notice => format!("-{}-", l.nick),
+        LineKind::Info => "--".into(),
+        LineKind::Error => "!!".into(),
+        LineKind::Join => "-->".into(),
+        LineKind::Part => "<--".into(),
+    }
+}
+
+/// The text of a line as styled runs (its formatting and highlights on top of `base`).
+fn runs_of(l: &Line, base: Style) -> Vec<(String, Style)> {
+    let base = match l.color {
+        Some(c) => base.fg(color(c)),
+        None => base,
+    };
+    if l.spans.is_empty() {
+        vec![(l.text.clone(), base)]
+    } else {
+        l.spans.iter().map(|s| (s.text.clone(), span_style(base, &s.style))).collect()
+    }
 }
 
 fn parts(l: &Line) -> Parts {
+    let label = label_of(l);
     let nick = Style::new().fg(nick_color(&l.nick)).add_modifier(if l.mine { Modifier::BOLD } else { Modifier::empty() });
-    let plain = |label: &str, label_fg: Color, text_fg: Color| Parts {
-        label: label.to_owned(),
-        label_style: Style::new().fg(label_fg),
-        text: l.text.clone(),
-        text_style: Style::new().fg(text_fg),
-    };
+    let plain = |label_fg: Color, text_fg: Color| Parts { label: label.clone(), label_style: Style::new().fg(label_fg), runs: runs_of(l, Style::new().fg(text_fg)) };
     match l.kind {
-        LineKind::Chat => Parts {
-            label: l.nick.clone(),
-            label_style: nick,
-            text: l.text.clone(),
-            text_style: if l.mention { Style::new().fg(Color::LightYellow).add_modifier(Modifier::BOLD) } else { Style::new() },
-        },
-        LineKind::Action => Parts {
-            label: "*".into(),
-            label_style: Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
-            text: format!("{} {}", l.nick, l.text),
-            text_style: Style::new().fg(Color::Magenta).add_modifier(Modifier::ITALIC),
-        },
-        LineKind::Notice => Parts { label: format!("-{}-", l.nick), label_style: Style::new().fg(Color::Cyan), text: l.text.clone(), text_style: Style::new().fg(Color::Cyan) },
-        LineKind::Info => plain("--", Color::DarkGray, Color::Gray),
-        LineKind::Error => plain("!!", Color::Red, Color::Red),
-        LineKind::Join => plain("-->", Color::Green, Color::Green),
-        LineKind::Part => plain("<--", Color::Yellow, Color::Yellow),
+        LineKind::Chat => {
+            let base = if l.mention && !l.hit { Style::new().fg(Color::LightYellow).add_modifier(Modifier::BOLD) } else { Style::new() };
+            Parts { label: label.clone(), label_style: nick, runs: runs_of(l, base) }
+        }
+        LineKind::Action => {
+            let base = Style::new().fg(Color::Magenta).add_modifier(Modifier::ITALIC);
+            let mut runs = vec![(format!("{} ", l.nick), base)];
+            runs.extend(runs_of(l, base));
+            Parts { label: label.clone(), label_style: Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD), runs }
+        }
+        LineKind::Notice => Parts { label: label.clone(), label_style: Style::new().fg(Color::Cyan), runs: runs_of(l, Style::new().fg(Color::Cyan)) },
+        LineKind::Info => plain(Color::DarkGray, Color::Gray),
+        LineKind::Error => plain(Color::Red, Color::Red),
+        LineKind::Join => plain(Color::Green, Color::Green),
+        LineKind::Part => plain(Color::Yellow, Color::Yellow),
     }
 }
 
 /// How wide the nick column should be for the recent lines of a window.
 fn nick_width(lines: &[Line]) -> usize {
-    let widest = lines.iter().rev().take(300).map(|l| parts(l).label.width()).max().unwrap_or(0);
+    let widest = lines.iter().rev().take(300).map(|l| label_of(l).width()).max().unwrap_or(0);
     widest.clamp(NICK_COLS.0, NICK_COLS.1)
 }
 
@@ -118,7 +186,7 @@ fn rows_for(l: &Line, width: usize, nick_cols: usize) -> Vec<RLine<'static>> {
     let p = parts(l);
     let rule = Span::styled(" │ ", Style::new().fg(RULE));
     let mut out = Vec::new();
-    for (i, row) in text::wrap(&p.text, avail).into_iter().enumerate() {
+    for (i, row) in text::wrap_styled(&p.runs, avail).into_iter().enumerate() {
         let mut spans = Vec::new();
         if i == 0 {
             spans.push(Span::styled(time_cols(&l.time), Style::new().fg(Color::DarkGray)));
@@ -128,7 +196,7 @@ fn rows_for(l: &Line, width: usize, nick_cols: usize) -> Vec<RLine<'static>> {
             spans.push(Span::raw(" ".repeat(4 + 1 + nick_cols)));
         }
         spans.push(rule.clone());
-        spans.push(Span::styled(row, p.text_style));
+        spans.extend(row.into_iter().map(|(t, st)| Span::styled(t, st)));
         out.push(RLine::from(spans));
     }
     out
@@ -156,7 +224,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     let center = cols[next];
     if show_nicks {
-        draw_nicks(f, cols[next + 1], &mut app.bufs[app.active]);
+        draw_nicks(f, cols[next + 1], &mut app.bufs[app.active], &app.lists.buddies);
     }
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).split(center);
     draw_topic(f, rows[0], app);
@@ -280,7 +348,7 @@ fn draw_buffers(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn draw_nicks(f: &mut Frame, area: Rect, b: &mut Buffer) {
+fn draw_nicks(f: &mut Frame, area: Rect, b: &mut Buffer, buddy_list: &[Buddy]) {
     let block = Block::default().borders(Borders::LEFT).border_style(Style::new().fg(RULE));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -291,7 +359,11 @@ fn draw_nicks(f: &mut Frame, area: Rect, b: &mut Buffer) {
         let pad = if sym.is_empty() { " ".to_owned() } else { sym.clone() };
         rows.push(RLine::from(vec![
             Span::styled(pad, Style::new().fg(rank_color(sym)).add_modifier(Modifier::BOLD)),
-            Span::styled(clip(nick, (inner.width as usize).saturating_sub(1)), Style::new().fg(nick_color(nick))),
+            Span::styled(clip(nick, (inner.width as usize).saturating_sub(1)), {
+                // buddies stand out in the list
+                let st = Style::new().fg(nick_color(nick));
+                if buddies::find(buddy_list, nick).is_some() { st.add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { st }
+            }),
         ]));
     }
     f.render_widget(Paragraph::new(rows), inner);
@@ -390,6 +462,7 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
 mod tests {
     use super::*;
     use crate::config::Settings;
+    use crate::lists::Lists;
     use chimerairc_core::{ChatKind, Event};
     use chimerairc_proto::Source;
     use ratatui::backend::TestBackend;
@@ -409,7 +482,7 @@ mod tests {
     fn joined_app() -> App {
         let mut s = Settings::default();
         s.nick = "me".into();
-        let mut a = App::new(s);
+        let mut a = App::new(s, Lists::default());
         a.connect(crate::command::ServerSpec { host: "irc.test".into(), port: 6697, tls: true }, vec![]);
         a.on_net(1, Event::Registered { nick: "me".into() });
         a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
@@ -499,7 +572,7 @@ mod tests {
 
     #[test]
     fn rows_have_the_time_and_nick_columns_and_hang_their_continuations() {
-        let l = Line { time: "10:07".into(), kind: LineKind::Chat, nick: "bob".into(), text: "aaa bbb ccc ddd".into(), mention: false, mine: false };
+        let l = Line::new("10:07".into(), LineKind::Chat, "bob".into(), "aaa bbb ccc ddd".into(), false, false);
         let rows = rows_for(&l, 4 + 1 + 6 + 3 + 12, 6);
         let plain: Vec<String> = rows.iter().map(|r| r.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect();
         assert_eq!(plain, ["1007 bob    │ aaa bbb ccc".to_owned(), format!("{}│ ddd", " ".repeat(12))]);
@@ -509,10 +582,63 @@ mod tests {
     fn long_nicks_are_cut_with_a_plus_and_the_column_follows_the_nicks() {
         assert_eq!(fit("verylongnickname", 8), "verylon+");
         assert_eq!(fit("bob", 6), "bob   ");
-        let l = |nick: &str| Line { time: String::new(), kind: LineKind::Chat, nick: nick.into(), text: "x".into(), mention: false, mine: false };
+        let l = |nick: &str| Line::new(String::new(), LineKind::Chat, nick.into(), "x".into(), false, false);
         assert_eq!(nick_width(&[l("bob")]), NICK_COLS.0);
         assert_eq!(nick_width(&[l("bob"), l("someonewithanicklongerthanallowed")]), NICK_COLS.1);
         assert_eq!(nick_width(&[l("eightnick")]), 9);
+    }
+
+    /// The colour of the first cell on the screen that shows `word`'s first letter.
+    fn colour_of(app: &mut App, word: &str) -> Option<Color> {
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        for y in 0..20u16 {
+            let row: Vec<String> = (0..100u16).map(|x| buf[(x, y)].symbol().to_owned()).collect();
+            let text = row.concat();
+            if let Some(i) = text.find("│ ") {
+                if let Some(at) = text[i..].find(word) {
+                    let col = text[..i + at].chars().count() as u16;
+                    return Some(buf[(col, y)].fg);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn highlights_irc_colours_and_whole_line_rules_are_drawn() {
+        let mut a = joined_app();
+        a.on_net(1, chat("carol!c@h", "#rust", "plain words and \u{3}04red words\u{3} here"));
+        let plain = colour_of(&mut a, "plain").unwrap();
+        let red = colour_of(&mut a, "red words").unwrap();
+        assert_eq!(plain, Color::Reset);
+        assert_ne!(red, Color::Reset, "an IRC colour is shown");
+        a.exec(crate::command::parse("/highlight add -color teal needle"));
+        a.exec(crate::command::parse("/highlight add -l -color 00FF00 urgent"));
+        a.on_net(1, chat("carol!c@h", "#rust", "a needle in a stack"));
+        a.on_net(1, chat("carol!c@h", "#rust", "this is urgent now"));
+        assert_ne!(colour_of(&mut a, "needle").unwrap(), Color::Reset);
+        assert_eq!(colour_of(&mut a, "stack").unwrap(), Color::Reset, "only the matching word has the colour");
+        let whole = colour_of(&mut a, "this is urgent").unwrap();
+        assert_ne!(whole, Color::Reset, "a whole-line rule colours the line");
+        assert_eq!(colour_of(&mut a, "now").unwrap(), whole);
+    }
+
+    #[test]
+    fn colours_are_matched_to_the_256_palette() {
+        assert_eq!(nearest_256(irc::Rgb(255, 0, 0)), 196);
+        assert_eq!(nearest_256(irc::Rgb(0, 0, 0)), 16);
+        assert_eq!(nearest_256(irc::Rgb(255, 255, 255)), 231);
+        assert!((232..=255).contains(&nearest_256(irc::Rgb(128, 128, 128))), "a mid grey comes from the grey ramp");
+    }
+
+    #[test]
+    fn wrapped_text_keeps_the_colour_of_each_part() {
+        let mut a = joined_app();
+        a.on_net(1, chat("carol!c@h", "#rust", &format!("{} \u{3}04{}", "word ".repeat(15), "redword ".repeat(10))));
+        let rows = screen(&mut a, 100, 20);
+        assert!(rows.iter().filter(|r| r.contains("redword")).count() >= 2, "{rows:#?}");
     }
 
     #[test]
