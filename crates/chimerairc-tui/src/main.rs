@@ -34,6 +34,8 @@ const USAGE: &str = "ChimeraIRC (terminal)
 Usage: chimerairc-tui [options] [host[:port]]
 
   --plain          connect without TLS (TLS on port 6697 is the default)
+  --sasl <account> log in with this SASL account (the password is asked for)
+  --ask-password   ask for a server password
   --nick <nick>    nickname to use
   --user <name>    user name (ident) to use
   --join <list>    channels to join, e.g. #rust,#linux
@@ -45,13 +47,15 @@ Settings are read from ~/.config/chimerairc/tui.ini; see the README. Inside the 
 struct Args {
     host: Option<String>,
     plain: bool,
+    sasl: Option<String>,
+    ask_password: bool,
     nick: Option<String>,
     user: Option<String>,
     join: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { host: None, plain: false, nick: None, user: None, join: Vec::new() };
+    let mut a = Args { host: None, plain: false, sasl: None, ask_password: false, nick: None, user: None, join: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -64,6 +68,8 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "--plain" => a.plain = true,
+            "--sasl" => a.sasl = Some(it.next().ok_or("--sasl needs the account name")?),
+            "--ask-password" => a.ask_password = true,
             "--nick" => a.nick = Some(it.next().ok_or("--nick needs a value")?),
             "--user" => a.user = Some(it.next().ok_or("--user needs a value")?),
             "--join" => a.join = it.next().ok_or("--join needs a value")?.split(',').filter(|c| !c.is_empty()).map(command::channel_name).collect(),
@@ -99,7 +105,12 @@ fn main() -> io::Result<()> {
     let mut app = App::new(settings, lists::Lists::load());
     // a server on the command line replaces the ones in the settings file
     let from_command_line = match &args.host {
-        Some(h) => match command::parse(&format!("/server {h}{}", if args.plain { " -plain" } else { "" })) {
+        Some(h) => match command::parse(&format!(
+            "/server {h}{}{}{}",
+            if args.plain { " -plain" } else { "" },
+            args.sasl.as_deref().map(|a| format!(" -sasl {a}")).unwrap_or_default(),
+            if args.ask_password { " -pass" } else { "" }
+        )) {
             command::Command::Server(spec) => Some(spec),
             command::Command::Bad(e) => {
                 eprintln!("chimerairc-tui: {e}");
@@ -182,13 +193,15 @@ fn serve(app: &mut App, rt: &tokio::runtime::Runtime, tx: &mpsc::UnboundedSender
     let mut exit = false;
     for out in app.take_out() {
         match out {
-            Out::Connect { net: id, host, port, tls, nick, user, realname, ignores, watch } => {
+            Out::Connect { net: id, host, port, tls, nick, user, realname, ignores, watch, sasl, password } => {
                 let mut cfg = Config::new(&host, &nick);
                 cfg.port = port;
                 cfg.tls = tls;
                 cfg.user = user;
                 cfg.realname = realname;
                 cfg.ignores = ignores;
+                cfg.sasl = sasl.map(|(account, pw)| (account, pw.expose().to_owned()));
+                cfg.password = password.map(|pw| pw.expose().to_owned());
                 let (client, mut events) = {
                     let _guard = rt.enter();
                     net::spawn(cfg)

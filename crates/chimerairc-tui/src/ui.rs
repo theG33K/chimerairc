@@ -425,17 +425,26 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
     let b = app.active_buf();
     let nick = app.net(b.net).map(|n| n.nick.as_str()).unwrap_or(&app.settings.nick);
     let dim = Style::new().fg(Color::DarkGray);
-    let prompt = vec![
-        Span::styled("[", dim),
-        Span::styled(b.name.clone(), Style::new().fg(Color::Cyan)),
-        Span::styled("][", dim),
-        Span::styled(nick.to_owned(), Style::new().fg(Color::LightGreen)),
-        Span::styled("] ", dim),
-    ];
+    // a question (a password, say) takes over the line, and what is typed for it is not shown
+    let asking = app.prompt_view();
+    let prompt = match &asking {
+        Some((label, _)) => vec![Span::styled(label.clone(), Style::new().fg(Color::LightYellow).add_modifier(Modifier::BOLD))],
+        None => vec![
+            Span::styled("[", dim),
+            Span::styled(b.name.clone(), Style::new().fg(Color::Cyan)),
+            Span::styled("][", dim),
+            Span::styled(nick.to_owned(), Style::new().fg(Color::LightGreen)),
+            Span::styled("] ", dim),
+        ],
+    };
     let prompt_w: usize = prompt.iter().map(|s| s.content.width()).sum();
     let width = (area.width as usize).saturating_sub(prompt_w).max(1);
-    let chars: Vec<char> = app.input.text().chars().collect();
-    let cursor = app.input.cursor().min(chars.len());
+    let (typed, at) = match &asking {
+        Some((_, shown)) => (shown.clone(), shown.chars().count()),
+        None => (app.input.text(), app.input.cursor()),
+    };
+    let chars: Vec<char> = typed.chars().collect();
+    let cursor = at.min(chars.len());
     // scroll sideways so the cursor stays on screen
     let mut start = 0;
     while start < cursor && chars[start..cursor].iter().map(|c| c.width().unwrap_or(0)).sum::<usize>() >= width {
@@ -483,7 +492,7 @@ mod tests {
         let mut s = Settings::default();
         s.nick = "me".into();
         let mut a = App::new(s, Lists::default());
-        a.connect(crate::command::ServerSpec { host: "irc.test".into(), port: 6697, tls: true }, vec![]);
+        a.connect(crate::command::ServerSpec::new("irc.test", 6697, true), vec![]);
         a.on_net(1, Event::Registered { nick: "me".into() });
         a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
         a.on_net(1, Event::Members { channel: "#rust".into(), members: vec![("@".into(), "op".into()), ("+".into(), "bob".into()), ("".into(), "me".into())] });
@@ -536,6 +545,20 @@ mod tests {
         a.input.set(&format!("{}END", "x".repeat(200)));
         let row = &screen(&mut a, 100, 20)[19];
         assert!(row.contains("END"), "the end of a long line is in view: {row}");
+    }
+
+    #[test]
+    fn a_password_prompt_hides_what_is_typed() {
+        let mut a = joined_app();
+        let mut spec = crate::command::ServerSpec::new("irc.two", 6697, true);
+        spec.sasl = Some("alice".into());
+        a.connect(spec, vec![]);
+        for c in "hunter2".chars() {
+            a.on_key(ratatui::crossterm::event::KeyEvent::new(ratatui::crossterm::event::KeyCode::Char(c), ratatui::crossterm::event::KeyModifiers::NONE));
+        }
+        let rows = screen(&mut a, 100, 20).join("\n");
+        assert!(rows.contains("SASL password for alice on irc.two: *******"), "{rows}");
+        assert!(!rows.contains("hunter2"), "the password is never drawn: {rows}");
     }
 
     #[test]

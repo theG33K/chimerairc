@@ -55,7 +55,7 @@ Where the project is and where it is going. These are plans and ideas, not promi
 
 **Terminal / Linux version** (`chimerairc-tui`), in progress: it connects with TLS, has channel and private windows, a
 nick list, scrollback, input history, Tab completion, IRC colours, highlights, an ignore list, a buddy list and the common
-commands. Still to do: SASL and server passwords, automatic reconnect, sounds, the IRCv3 extras (replies, reactions, read
+commands, and SASL or server-password logins (asked for hidden, never saved). Still to do: automatic reconnect, sounds, the IRCv3 extras (replies, reactions, read
 markers, metadata), DCC, the ident server, Lua scripts, a shared settings file with the Windows program, and release
 packages.
 

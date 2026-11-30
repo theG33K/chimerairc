@@ -170,8 +170,8 @@ To make the installer and the portable ZIP (into `dist\`), see [`packaging/READM
 
 `chimerairc-tui` is a text-mode client on the same engine, for Linux and other terminals (it also runs in Windows Terminal).
 It is early: connecting with TLS, channel and private windows, a nick list with ranks, scrollback, history, Tab completion,
-IRC colours and the everyday commands, plus highlights, an ignore list and a buddy list that work as in the Windows program.
-DCC, scripting, sounds, SASL and most settings are not there yet.
+IRC colours and the everyday commands, plus highlights, an ignore list and a buddy list that work as in the Windows program,
+and logging in with SASL or a server password. DCC, scripting, sounds and most settings are not there yet.
 
 ```sh
 cargo run -p chimerairc-tui -- irc.libera.chat --nick yourname --join '#rust'
@@ -182,7 +182,14 @@ On Linux, `rust-toolchain.toml` pins the Windows toolchain; if rustup tries to i
 <kbd>Ctrl</kbd>+<kbd>P</kbd>/<kbd>Ctrl</kbd>+<kbd>N</kbd> or <kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd> switch windows,
 <kbd>F2</kbd>/<kbd>F3</kbd> hide the window and nick lists, <kbd>Ctrl</kbd>+<kbd>Q</kbd> quits. Settings go in
 `~/.config/chimerairc/tui.ini`: `nick=`, `user=`, `realname=`, `quit_msg=` and one `connect=host port tls|plain #chan,#chan`
-line for each network to join at start, and `bell=1` to ring the terminal bell for highlights, private messages and buddies.
+line for each network to join at start (after the channels, add `sasl=account` to log in and `askpass` to ask for a server
+password), and `bell=1` to ring the terminal bell for highlights, private messages and buddies.
+
+**Logging in:** `/server irc.libera.chat -sasl youraccount` (or `--sasl youraccount` on the command line) asks for the
+SASL password on the input line. It is typed hidden, used for that connection only and never saved or shown. `-pass` (or
+`--ask-password`) asks for a server password the same way, and a `connect=` line with `sasl=account` does it at start.
+SCRAM-SHA-256 is used when the server offers it, otherwise PLAIN; if the connection is not encrypted you are asked to
+confirm before a password is sent.
 
 `/highlight add [-r] [-c] [-w] [-l] [-color red] [-in #a,#b] [-sound off] <word>`, `/ignore <nick|mask> [-msg] [-notice] [-ctcp] [-net host] [-in #a,#b]`
 and `/buddy add <nick> [group]` change the lists (each command alone lists them, `del` removes). They are kept in

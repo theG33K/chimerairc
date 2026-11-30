@@ -5,6 +5,16 @@ pub struct ServerSpec {
     pub host: String,
     pub port: u16,
     pub tls: bool,
+    /// A SASL account to log in with (its password is asked for each time).
+    pub sasl: Option<String>,
+    /// Ask for a server password (PASS) each time.
+    pub ask_pass: bool,
+}
+
+impl ServerSpec {
+    pub fn new(host: &str, port: u16, tls: bool) -> ServerSpec {
+        ServerSpec { host: host.to_owned(), port, tls, sasl: None, ask_pass: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,15 +76,24 @@ pub fn channel_name(s: &str) -> String {
     }
 }
 
-/// `host`, `host:port`, `host port`, with `+port` or `-tls` for TLS and `-plain` for no TLS (TLS is the default).
+/// `host`, `host:port`, `host port`, with `+port` or `-tls` for TLS and `-plain` for no TLS (TLS is the default),
+/// `-sasl <account>` to log in (the password is asked for) and `-pass` to ask for a server password.
 fn server_spec(args: &str) -> Result<ServerSpec, String> {
     let mut host = String::new();
     let mut port: Option<u16> = None;
     let mut tls: Option<bool> = None;
-    for a in args.split_whitespace() {
+    let mut sasl: Option<String> = None;
+    let mut ask_pass = false;
+    let mut words = args.split_whitespace();
+    while let Some(a) = words.next() {
         match a {
             "-tls" | "-ssl" => tls = Some(true),
             "-plain" | "-notls" | "-nossl" => tls = Some(false),
+            "-pass" | "-password" => ask_pass = true,
+            "-sasl" => match words.next() {
+                Some(acct) if !acct.starts_with('-') && !acct.contains(['\0', '\r', '\n', ' ']) => sasl = Some(acct.to_owned()),
+                _ => return Err("-sasl needs the account name, e.g. /server irc.libera.chat -sasl myaccount".into()),
+            },
             _ if host.is_empty() => {
                 let (h, p) = match a.rsplit_once(':') {
                     Some((h, p)) if !h.is_empty() && !h.ends_with(':') && p.trim_start_matches('+').parse::<u16>().is_ok() => (h, Some(p)),
@@ -100,13 +119,13 @@ fn server_spec(args: &str) -> Result<ServerSpec, String> {
         }
     }
     if host.is_empty() {
-        return Err("Usage: /server <host>[:port] [-plain]   (TLS on port 6697 unless -plain)".into());
+        return Err("Usage: /server <host>[:port] [-plain] [-sasl account] [-pass]   (TLS on port 6697 unless -plain)".into());
     }
     if host.contains(['/', '\\', '@']) {
         return Err(format!("\"{host}\" is not a host name."));
     }
     let tls = tls.unwrap_or(true);
-    Ok(ServerSpec { host, port: port.unwrap_or(if tls { 6697 } else { 6667 }), tls })
+    Ok(ServerSpec { host, port: port.unwrap_or(if tls { 6697 } else { 6667 }), tls, sasl, ask_pass })
 }
 
 pub fn parse(line: &str) -> Command {
@@ -267,12 +286,18 @@ mod tests {
 
     #[test]
     fn servers_default_to_tls() {
-        let s = |h: &str, p: u16, t: bool| Command::Server(ServerSpec { host: h.into(), port: p, tls: t });
+        let s = |h: &str, p: u16, t: bool| Command::Server(ServerSpec::new(h, p, t));
         assert_eq!(parse("/server irc.libera.chat"), s("irc.libera.chat", 6697, true));
         assert_eq!(parse("/server irc.example.org:6667 -plain"), s("irc.example.org", 6667, false));
         assert_eq!(parse("/server irc.example.org 7000"), s("irc.example.org", 7000, true));
         assert_eq!(parse("/connect irc.example.org +6697"), s("irc.example.org", 6697, true));
         assert_eq!(parse("/server -plain irc.example.org"), s("irc.example.org", 6667, false));
+        let login = |sasl: Option<&str>, pass: bool| Command::Server(ServerSpec { host: "irc.libera.chat".into(), port: 6697, tls: true, sasl: sasl.map(str::to_owned), ask_pass: pass });
+        assert_eq!(parse("/server irc.libera.chat -sasl alice"), login(Some("alice"), false));
+        assert_eq!(parse("/server -pass irc.libera.chat"), login(None, true));
+        assert_eq!(parse("/server irc.libera.chat -sasl alice -pass"), login(Some("alice"), true));
+        bad("/server irc.libera.chat -sasl");
+        bad("/server irc.libera.chat -sasl -pass");
         bad("/server");
         bad("/server host notaport");
         bad("/server user@host");

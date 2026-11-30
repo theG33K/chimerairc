@@ -6,11 +6,13 @@
 //! user=howard
 //! realname=Howard
 //! quit_msg=See ya
-//! connect=irc.libera.chat 6697 tls #rust,#linux
+//! connect=irc.libera.chat 6697 tls #rust,#linux sasl=myaccount
 //! connect=irc.example.org 6667 plain
 //! ```
 //!
-//! Each `connect=` line is a network to connect to at start: host, port, `tls` or `plain`, and channels to join.
+//! Each `connect=` line is a network to connect to at start: host, port, `tls` or `plain`, and then in any order the
+//! channels to join, `sasl=account` to log in and `askpass` to ask for a server password. Passwords are never kept
+//! anywhere: they are asked for each time you connect.
 
 use std::path::PathBuf;
 
@@ -20,6 +22,10 @@ pub struct Connect {
     pub port: u16,
     pub tls: bool,
     pub join: Vec<String>,
+    /// A SASL account (the password is asked for at each connection and never kept).
+    pub sasl: Option<String>,
+    /// Ask for a server password at each connection.
+    pub ask_pass: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,8 +117,17 @@ fn parse_connect(v: &str) -> Option<Connect> {
         "plain" => false,
         _ => return None,
     };
-    let join = it.next().map(|c| c.split(',').filter(|c| !c.is_empty()).map(crate::command::channel_name).collect()).unwrap_or_default();
-    Some(Connect { host, port, tls, join })
+    let (mut join, mut sasl, mut ask_pass) = (Vec::new(), None, false);
+    for word in it {
+        if let Some(acct) = word.strip_prefix("sasl=") {
+            sasl = Some(acct.to_owned()).filter(|a| !a.is_empty());
+        } else if word == "askpass" {
+            ask_pass = true;
+        } else {
+            join = word.split(',').filter(|c| !c.is_empty()).map(crate::command::channel_name).collect();
+        }
+    }
+    Some(Connect { host, port, tls, join, sasl, ask_pass })
 }
 
 #[cfg(test)]
@@ -122,15 +137,15 @@ mod tests {
     #[test]
     fn settings_are_read_and_junk_is_ignored() {
         let s = Settings::parse(
-            "# comment\nnick=howard\nrealname=Howard D\nquit_msg=Bye now\nconnect=irc.libera.chat 6697 tls #rust,linux\nconnect=broken\nconnect=h 6667 plain\nnick=two words\n",
+            "# comment\nnick=howard\nrealname=Howard D\nquit_msg=Bye now\nconnect=irc.libera.chat 6697 tls #rust,linux sasl=alice\nconnect=broken\nconnect=h 6667 plain askpass\nnick=two words\n",
         );
         assert_eq!(s.nick, "howard");
         assert_eq!(s.user, "howard", "the user name follows the nick until it is set");
         assert_eq!(s.realname, "Howard D");
         assert_eq!(s.quit_msg, "Bye now");
         assert_eq!(s.connects.len(), 2);
-        assert_eq!(s.connects[0], Connect { host: "irc.libera.chat".into(), port: 6697, tls: true, join: vec!["#rust".into(), "#linux".into()] });
-        assert_eq!(s.connects[1], Connect { host: "h".into(), port: 6667, tls: false, join: vec![] });
+        assert_eq!(s.connects[0], Connect { host: "irc.libera.chat".into(), port: 6697, tls: true, join: vec!["#rust".into(), "#linux".into()], sasl: Some("alice".into()), ask_pass: false });
+        assert_eq!(s.connects[1], Connect { host: "h".into(), port: 6667, tls: false, join: vec![], sasl: None, ask_pass: true });
     }
 
     #[test]

@@ -12,7 +12,7 @@ use chimerairc_lists::buddies;
 use chimerairc_lists::highlight::{self, Marks, Place};
 use chimerairc_lists::ignorelist;
 use chimerairc_proto::{format, Message, Source};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub type NetId = u32;
@@ -123,10 +123,51 @@ pub struct Net {
     pub online: HashSet<String>,
 }
 
+/// A password. It prints as `***`, so it cannot get into a log or a test failure by accident.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+/// One thing to ask the user before a connection is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// The connection is not encrypted: send the password anyway?
+    ConfirmPlain,
+    /// The password of this SASL account.
+    SaslPass(String),
+    ServerPass,
+}
+
+/// A connection waiting for its answers.
+struct Pending {
+    net: NetId,
+    spec: ServerSpec,
+    steps: VecDeque<Step>,
+    sasl_pass: Option<String>,
+    server_pass: Option<String>,
+}
+
+/// The question being asked on the input line.
+struct Prompt {
+    pending: Pending,
+    text: String,
+}
+
 /// What the program has to do in the world outside, in the order it was asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Out {
-    Connect { net: NetId, host: String, port: u16, tls: bool, nick: String, user: String, realname: String, ignores: Vec<IgnoreRule>, watch: Vec<String> },
+    Connect { net: NetId, host: String, port: u16, tls: bool, nick: String, user: String, realname: String, ignores: Vec<IgnoreRule>, watch: Vec<String>, sasl: Option<(String, Secret)>, password: Option<Secret> },
     Send(NetId, Message),
     /// New ignore rules for every live connection.
     SetIgnores(Vec<IgnoreRule>),
@@ -149,6 +190,10 @@ pub struct App {
     pub show_buffers: bool,
     pub settings: Settings,
     pub lists: Lists,
+    /// The question on the input line (a password, or whether to send it unencrypted), if any.
+    prompt: Option<Prompt>,
+    /// Connections that still have to ask their questions.
+    waiting: VecDeque<Pending>,
     /// Rows of the chat area at the last draw (the size of a page).
     pub page: usize,
     out: Vec<Out>,
@@ -178,7 +223,7 @@ fn mentions(text: &str, nick: &str) -> bool {
 }
 
 pub const HELP: &[&str] = &[
-    "Commands: /server host[:port] [-plain]  /join #chan  /part  /msg nick text  /query nick  /me text  /nick new",
+    "Commands: /server host[:port] [-plain] [-sasl account] [-pass]  /join #chan  /part  /msg nick text  /query nick  /me text  /nick new",
     "          /topic [text]  /kick nick  /mode ...  /whois nick  /away [why]  /list  /names  /invite nick",
     "          /raw line  /close  /clear  /window n  /disconnect  /quit [message]",
     "Lists:    /highlight [add|del]  /ignore [nick|mask]  /unignore  /buddy [add|del]  /bell [on|off]   (each shows its own usage)",
@@ -197,6 +242,8 @@ impl App {
             show_buffers: true,
             settings,
             lists,
+            prompt: None,
+            waiting: VecDeque::new(),
             page: 10,
             out: Vec::new(),
             next_net: 1,
@@ -294,8 +341,31 @@ impl App {
 
     // ---- network -----------------------------------------------------------------------------------------------
 
-    /// Connect to `spec`; the active window's network is used again if it is not connected.
+    /// Connect to `spec`; the active window's network is used again if it is not connected. A login or a server
+    /// password is asked for first (on the input line, hidden, and never kept).
     pub fn connect(&mut self, spec: ServerSpec, join: Vec<String>) {
+        let id = self.prepare(&spec, join);
+        let mut steps = VecDeque::new();
+        if (spec.sasl.is_some() || spec.ask_pass) && !spec.tls {
+            steps.push_back(Step::ConfirmPlain);
+        }
+        if let Some(account) = &spec.sasl {
+            steps.push_back(Step::SaslPass(account.clone()));
+        }
+        if spec.ask_pass {
+            steps.push_back(Step::ServerPass);
+        }
+        let pending = Pending { net: id, spec, steps, sasl_pass: None, server_pass: None };
+        if pending.steps.is_empty() {
+            self.finish_connect(pending);
+        } else {
+            self.waiting.push_back(pending);
+            self.next_prompt();
+        }
+    }
+
+    /// The window and settings of a connection that is about to be made.
+    fn prepare(&mut self, spec: &ServerSpec, join: Vec<String>) -> NetId {
         let reuse = self
             .bufs
             .get(self.active)
@@ -312,13 +382,13 @@ impl App {
                 id
             }
         };
-        let (nick, user, realname) = (self.settings.nick.clone(), self.settings.user.clone(), self.settings.realname.clone());
+        let nick = self.settings.nick.clone();
         if let Some(n) = self.net_mut(id) {
             n.host = spec.host.clone();
             n.port = spec.port;
             n.tls = spec.tls;
-            n.nick = nick.clone();
-            n.state = NetState::Connecting;
+            n.nick = nick;
+            n.state = NetState::Idle;
             n.echo = false;
             n.join = join;
             n.online.clear();
@@ -326,15 +396,131 @@ impl App {
         let status = self.status_of(id);
         self.bufs[status].name = spec.host.clone();
         self.select(status);
-        self.line(status, LineKind::Info, &format!("Connecting to {}:{} ({})...", spec.host, spec.port, if spec.tls { "TLS" } else { "plaintext" }));
+        id
+    }
+
+    /// Everything needed is known: start the connection.
+    fn finish_connect(&mut self, p: Pending) {
+        let (nick, user, realname) = (self.settings.nick.clone(), self.settings.user.clone(), self.settings.realname.clone());
+        if let Some(n) = self.net_mut(p.net) {
+            n.state = NetState::Connecting;
+        }
+        let status = self.status_of(p.net);
+        let login = if p.sasl_pass.is_some() { ", logging in with SASL" } else { "" };
+        self.line(status, LineKind::Info, &format!("Connecting to {}:{} ({}{login})...", p.spec.host, p.spec.port, if p.spec.tls { "TLS" } else { "plaintext" }));
         let (ignores, watch) = (ignorelist::rules(&self.lists.ignores), buddies::nicks(&self.lists.buddies));
-        self.out.push(Out::Connect { net: id, host: spec.host, port: spec.port, tls: spec.tls, nick, user, realname, ignores, watch });
+        let sasl = p.spec.sasl.clone().zip(p.sasl_pass).map(|(account, pw)| (account, Secret(pw)));
+        let password = p.server_pass.map(Secret);
+        self.out.push(Out::Connect { net: p.net, host: p.spec.host, port: p.spec.port, tls: p.spec.tls, nick, user, realname, ignores, watch, sasl, password });
     }
 
     /// The networks of the settings file.
     pub fn autoconnect(&mut self) {
         for c in self.settings.connects.clone() {
-            self.connect(ServerSpec { host: c.host, port: c.port, tls: c.tls }, c.join);
+            let mut spec = ServerSpec::new(&c.host, c.port, c.tls);
+            spec.sasl = c.sasl;
+            spec.ask_pass = c.ask_pass;
+            self.connect(spec, c.join);
+        }
+    }
+
+    /// `/server host` uses the login the settings file names for that host.
+    fn with_known_login(&self, mut spec: ServerSpec) -> ServerSpec {
+        if let Some(c) = self.settings.connects.iter().find(|c| c.host.eq_ignore_ascii_case(&spec.host)) {
+            if spec.sasl.is_none() {
+                spec.sasl = c.sasl.clone();
+            }
+            spec.ask_pass |= c.ask_pass;
+        }
+        spec
+    }
+
+    // ---- questions ---------------------------------------------------------------------------------------------
+
+    /// Start the next waiting question, if none is being asked.
+    fn next_prompt(&mut self) {
+        if self.prompt.is_none() {
+            if let Some(pending) = self.waiting.pop_front() {
+                let note = "Passwords are asked for each connection and are never saved. Enter sends, Esc cancels.";
+                let status = self.status_of(pending.net);
+                self.line(status, LineKind::Info, note);
+                self.prompt = Some(Prompt { pending, text: String::new() });
+            }
+        }
+    }
+
+    /// What the input line shows while a question is open: the question and the (hidden) answer so far.
+    pub fn prompt_view(&self) -> Option<(String, String)> {
+        let p = self.prompt.as_ref()?;
+        let host = &p.pending.spec.host;
+        Some(match p.pending.steps.front()? {
+            Step::ConfirmPlain => (format!("{host} is not encrypted and the password would be readable on the network. Send it anyway? (y/N) "), p.text.clone()),
+            Step::SaslPass(account) => (format!("SASL password for {account} on {host}: "), "*".repeat(p.text.chars().count())),
+            Step::ServerPass => (format!("Server password for {host} (Enter for none): "), "*".repeat(p.text.chars().count())),
+        })
+    }
+
+    fn cancel_connect(&mut self, net: NetId) {
+        let status = self.status_of(net);
+        self.line(status, LineKind::Info, "Connection cancelled.");
+        self.next_prompt();
+    }
+
+    fn on_prompt_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(mut pr) = self.prompt.take() else { return };
+        match key.code {
+            KeyCode::Esc => self.cancel_connect(pr.pending.net),
+            KeyCode::Enter => {
+                let answer = std::mem::take(&mut pr.text);
+                self.answer(pr, answer);
+            }
+            KeyCode::Backspace => {
+                pr.text.pop();
+                self.prompt = Some(pr);
+            }
+            KeyCode::Char('u') if ctrl => {
+                pr.text.clear();
+                self.prompt = Some(pr);
+            }
+            KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                pr.text.push(c);
+                self.prompt = Some(pr);
+            }
+            _ => self.prompt = Some(pr),
+        }
+    }
+
+    fn answer(&mut self, mut pr: Prompt, answer: String) {
+        let net = pr.pending.net;
+        let Some(step) = pr.pending.steps.pop_front() else { return };
+        match step {
+            Step::ConfirmPlain => {
+                if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                    return self.cancel_connect(net);
+                }
+            }
+            Step::SaslPass(account) => {
+                if answer.is_empty() {
+                    let status = self.status_of(net);
+                    self.line(status, LineKind::Error, &format!("Enter the SASL password for {account}, or press Esc to stop connecting."));
+                    pr.pending.steps.push_front(Step::SaslPass(account));
+                    self.prompt = Some(pr);
+                    return;
+                }
+                pr.pending.sasl_pass = Some(answer);
+            }
+            Step::ServerPass => {
+                if !answer.is_empty() {
+                    pr.pending.server_pass = Some(answer);
+                }
+            }
+        }
+        if pr.pending.steps.is_empty() {
+            self.finish_connect(pr.pending);
+            self.next_prompt();
+        } else {
+            self.prompt = Some(pr);
         }
     }
 
@@ -691,12 +877,19 @@ impl App {
     // ---- keys ----------------------------------------------------------------------------------------------------
 
     pub fn on_paste(&mut self, s: &str) {
-        self.input.insert_str(s);
+        if let Some(p) = self.prompt.as_mut() {
+            p.text.extend(s.chars().filter(|c| !c.is_control()));
+        } else {
+            self.input.insert_str(s);
+        }
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.prompt.is_some() && !(ctrl && key.code == KeyCode::Char('q')) {
+            return self.on_prompt_key(key);
+        }
         match key.code {
             KeyCode::Char('q') if ctrl => self.exec(Command::Quit(None)),
             KeyCode::Char('p') if ctrl => self.select_offset(-1),
@@ -874,7 +1067,10 @@ impl App {
                 }
                 self.out.push(Out::Exit);
             }
-            Command::Server(spec) => self.connect(spec, Vec::new()),
+            Command::Server(spec) => {
+                let spec = self.with_known_login(spec);
+                self.connect(spec, Vec::new());
+            }
             Command::Disconnect(why) => {
                 let live = self.net(cur).is_some_and(|n| matches!(n.state, NetState::Online | NetState::Connecting));
                 if live {
@@ -1049,7 +1245,7 @@ mod tests {
     /// An app with one connected network (id 1) showing its status window.
     fn online() -> App {
         let mut a = app();
-        a.connect(ServerSpec { host: "irc.test".into(), port: 6697, tls: true }, vec!["#rust".into()]);
+        a.connect(ServerSpec::new("irc.test", 6697, true), vec!["#rust".into()]);
         a.take_out();
         a.on_net(1, Event::Connected);
         a.on_net(1, Event::Registered { nick: "me".into() });
@@ -1094,7 +1290,7 @@ mod tests {
         assert!(matches!(&out[0], Out::Connect { host, port: 6697, tls: true, nick, .. } if host == "irc.test" && nick == "me"));
         // once logged in, the channels of the settings are joined
         let mut a = app();
-        a.connect(ServerSpec { host: "h".into(), port: 6667, tls: false }, vec!["#a".into(), "#b".into()]);
+        a.connect(ServerSpec::new("h", 6667, false), vec!["#a".into(), "#b".into()]);
         a.take_out();
         a.on_net(1, Event::Registered { nick: "me".into() });
         assert_eq!(sent(a.take_out()), ["JOIN #a", "JOIN #b"]);
@@ -1104,12 +1300,12 @@ mod tests {
     #[test]
     fn a_second_server_command_reuses_an_unconnected_window_and_adds_a_new_one_otherwise() {
         let mut a = app();
-        a.connect(ServerSpec { host: "one".into(), port: 6697, tls: true }, vec![]);
+        a.connect(ServerSpec::new("one", 6697, true), vec![]);
         a.on_net(1, Event::Disconnected { reason: "gone".into() });
-        a.connect(ServerSpec { host: "two".into(), port: 6697, tls: true }, vec![]);
+        a.connect(ServerSpec::new("two", 6697, true), vec![]);
         assert_eq!(a.nets.len(), 1, "the dead network is used again");
         assert_eq!(a.bufs[a.active].name, "two");
-        a.connect(ServerSpec { host: "three".into(), port: 6697, tls: true }, vec![]);
+        a.connect(ServerSpec::new("three", 6697, true), vec![]);
         assert_eq!(a.nets.len(), 2, "a live network is left alone");
     }
 
@@ -1384,7 +1580,7 @@ mod tests {
         // a connection made now starts with the rules, and with the buddies
         type_line(&mut a, "/buddy add alice");
         a.take_out();
-        a.connect(ServerSpec { host: "two.test".into(), port: 6697, tls: true }, vec![]);
+        a.connect(ServerSpec::new("two.test", 6697, true), vec![]);
         match &a.take_out()[0] {
             Out::Connect { ignores, watch, .. } => {
                 assert_eq!(ignores.len(), 1);
@@ -1435,6 +1631,150 @@ mod tests {
         type_line(&mut a, "/bell maybe");
         assert!(a.active_buf().lines.last().unwrap().text.contains("Usage"));
         assert!(a.take_out().is_empty(), "a mistake changes and saves nothing");
+    }
+
+    fn type_secret(a: &mut App, s: &str) {
+        for c in s.chars() {
+            a.on_key(key(KeyCode::Char(c)));
+        }
+        a.on_key(key(KeyCode::Enter));
+    }
+
+    fn all_text(a: &App) -> String {
+        (0..a.bufs.len()).flat_map(|i| texts(a, i)).collect::<Vec<_>>().join("\n")
+    }
+
+    fn connects(out: &[Out]) -> Vec<&Out> {
+        out.iter().filter(|o| matches!(o, Out::Connect { .. })).collect()
+    }
+
+    #[test]
+    fn a_sasl_login_asks_for_the_password_hidden_and_connects_with_it() {
+        let mut a = app();
+        type_line(&mut a, "/server irc.test -sasl alice");
+        assert!(connects(&a.take_out()).is_empty(), "nothing is sent before the password is known");
+        assert_eq!(a.net(1).unwrap().state, NetState::Idle);
+        let (label, shown) = a.prompt_view().unwrap();
+        assert_eq!(label, "SASL password for alice on irc.test: ");
+        for c in "hunter2".chars() {
+            a.on_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(a.prompt_view().unwrap().1, "*******", "was {shown:?}, now hidden");
+        a.on_key(key(KeyCode::Backspace));
+        assert_eq!(a.prompt_view().unwrap().1, "******");
+        a.on_key(key(KeyCode::Char('2')));
+        a.on_key(key(KeyCode::Enter));
+        let out = a.take_out();
+        match &out[0] {
+            Out::Connect { sasl: Some((account, pw)), password: None, tls: true, .. } => {
+                assert_eq!(account, "alice");
+                assert_eq!(pw.expose(), "hunter2");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(a.prompt_view().is_none());
+        assert_eq!(a.net(1).unwrap().state, NetState::Connecting);
+        // it is never shown, in any window or in the debug text of what is passed on
+        assert!(!all_text(&a).contains("hunter2"));
+        assert!(!format!("{out:?}").contains("hunter2"));
+        assert!(a.input.text().is_empty(), "and it did not go through the input line");
+    }
+
+    #[test]
+    fn escape_cancels_and_an_empty_sasl_password_is_asked_again() {
+        let mut a = app();
+        type_line(&mut a, "/server irc.test -sasl alice");
+        a.on_key(key(KeyCode::Enter));
+        assert!(a.prompt_view().is_some(), "an empty answer is not accepted");
+        assert!(all_text(&a).contains("Enter the SASL password for alice"));
+        a.on_key(key(KeyCode::Char('x')));
+        a.on_key(key(KeyCode::Esc));
+        assert!(a.prompt_view().is_none());
+        assert!(connects(&a.take_out()).is_empty());
+        assert!(all_text(&a).contains("Connection cancelled."));
+        assert_eq!(a.net(1).unwrap().state, NetState::Idle);
+        // asking again works, the window is used again
+        type_line(&mut a, "/server irc.test -sasl alice");
+        type_secret(&mut a, "pw");
+        assert_eq!(connects(&a.take_out()).len(), 1);
+        assert_eq!(a.nets.len(), 1);
+    }
+
+    #[test]
+    fn a_login_and_a_server_password_are_asked_in_turn() {
+        let mut a = app();
+        type_line(&mut a, "/server irc.test -sasl alice -pass");
+        assert!(a.prompt_view().unwrap().0.starts_with("SASL password"));
+        type_secret(&mut a, "one");
+        assert!(a.take_out().is_empty(), "still one question to go");
+        assert!(a.prompt_view().unwrap().0.starts_with("Server password"));
+        type_secret(&mut a, "two");
+        match &a.take_out()[0] {
+            Out::Connect { sasl: Some((_, s)), password: Some(p), .. } => assert_eq!((s.expose(), p.expose()), ("one", "two")),
+            other => panic!("{other:?}"),
+        }
+        // the server password may be left out
+        type_line(&mut a, "/disconnect");
+        let mut b = app();
+        type_line(&mut b, "/server irc.test -pass");
+        a.take_out();
+        b.on_key(key(KeyCode::Enter));
+        match &b.take_out()[0] {
+            Out::Connect { password: None, sasl: None, .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_password_over_plain_text_needs_a_yes_first() {
+        let mut a = app();
+        type_line(&mut a, "/server irc.test -plain -sasl alice");
+        let (label, _) = a.prompt_view().unwrap();
+        assert!(label.contains("not encrypted") && label.ends_with("(y/N) "), "{label}");
+        type_secret(&mut a, "n");
+        assert!(a.prompt_view().is_none() && connects(&a.take_out()).is_empty(), "anything but yes stops it");
+        type_line(&mut a, "/server irc.test -plain -sasl alice");
+        type_secret(&mut a, "y");
+        assert!(a.prompt_view().unwrap().0.starts_with("SASL password"));
+        type_secret(&mut a, "pw");
+        assert_eq!(connects(&a.take_out()).len(), 1);
+    }
+
+    #[test]
+    fn the_settings_file_names_the_login_for_a_host_and_networks_ask_one_after_another() {
+        let mut s = Settings::default();
+        s.nick = "me".into();
+        s.connects = vec![
+            crate::config::Connect { host: "one.test".into(), port: 6697, tls: true, join: vec!["#a".into()], sasl: Some("alice".into()), ask_pass: false },
+            crate::config::Connect { host: "two.test".into(), port: 6697, tls: true, join: vec![], sasl: Some("bob".into()), ask_pass: false },
+            crate::config::Connect { host: "three.test".into(), port: 6697, tls: true, join: vec![], sasl: None, ask_pass: false },
+        ];
+        let mut a = App::new(s, Lists::default());
+        a.autoconnect();
+        let out = a.take_out();
+        assert_eq!(connects(&out).len(), 1, "the network with no login connects at once");
+        assert!(a.prompt_view().unwrap().0.contains("alice on one.test"));
+        type_secret(&mut a, "pw1");
+        assert!(a.prompt_view().unwrap().0.contains("bob on two.test"), "the next one asks only when the first is done");
+        type_secret(&mut a, "pw2");
+        let out = a.take_out();
+        assert_eq!(connects(&out).len(), 2);
+        // /server with just the host picks the login up from the file
+        a.on_net(1, Event::Disconnected { reason: "x".into() });
+        a.select(a.bufs.iter().position(|b| b.net == 1).unwrap());
+        type_line(&mut a, "/server ONE.test");
+        assert!(a.prompt_view().unwrap().0.contains("alice on ONE.test"));
+    }
+
+    #[test]
+    fn pasting_goes_to_the_question_and_ctrl_q_still_quits() {
+        let mut a = app();
+        type_line(&mut a, "/server irc.test -sasl alice");
+        a.on_paste("secret\nline");
+        assert_eq!(a.prompt_view().unwrap().1.len(), "secretline".len());
+        assert!(a.input.text().is_empty());
+        a.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(a.take_out().contains(&Out::Exit));
     }
 
     #[test]
