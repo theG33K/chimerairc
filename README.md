@@ -171,7 +171,8 @@ To make the installer and the portable ZIP (into `dist\`), see [`packaging/READM
 `chimerairc-tui` is a text-mode client on the same engine, for Linux and other terminals (it also runs in Windows Terminal).
 It is early: connecting with TLS, channel and private windows, a nick list with ranks, scrollback, history, Tab completion,
 IRC colours and the everyday commands, plus highlights, an ignore list and a buddy list that work as in the Windows program,
-and logging in with SASL or a server password. DCC, scripting, sounds and most settings are not there yet.
+logging in with SASL or a server password, and automatic reconnecting. DCC, scripting, sounds and most settings are not
+there yet.
 
 ```sh
 cargo run -p chimerairc-tui -- irc.libera.chat --nick yourname --join '#rust'
@@ -190,6 +191,12 @@ SASL password on the input line. It is typed hidden, used for that connection on
 `--ask-password`) asks for a server password the same way, and a `connect=` line with `sasl=account` does it at start.
 SCRAM-SHA-256 is used when the server offers it, otherwise PLAIN; if the connection is not encrypted you are asked to
 confirm before a password is sent.
+
+**Reconnecting:** when a connection that worked is lost, the client tries again after 5 s, then 10 s, 20 s and so on up
+to 2 minutes (15 tries, with a little randomness), logs in the same way and joins the channels that were open. The
+password you typed is kept in memory for that, and only for that: it is never written to disk, and it is forgotten when
+you `/disconnect`, when the client gives up, or when the server refuses it. `/disconnect` also stops a reconnect that is
+waiting. A server that never worked, such as a mistyped name, is not retried.
 
 `/highlight add [-r] [-c] [-w] [-l] [-color red] [-in #a,#b] [-sound off] <word>`, `/ignore <nick|mask> [-msg] [-notice] [-ctcp] [-net host] [-in #a,#b]`
 and `/buddy add <nick> [group]` change the lists (each command alone lists them, `del` removes). They are kept in

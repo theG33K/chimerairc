@@ -27,6 +27,8 @@ enum Msg {
     Paste(String),
     Redraw,
     Net(NetId, Event),
+    /// A reconnect timer ran out (connection, generation).
+    Retry(NetId, u32),
 }
 
 const USAGE: &str = "ChimeraIRC (terminal)
@@ -175,6 +177,7 @@ fn run(
                 Msg::Key(k) => app.on_key(k),
                 Msg::Paste(s) => app.on_paste(&s),
                 Msg::Redraw => {}
+                Msg::Retry(id, generation) => app.on_retry(id, generation),
                 Msg::Net(id, ev) => {
                     let gone = matches!(ev, Event::Disconnected { .. });
                     app.on_net(id, ev);
@@ -238,6 +241,13 @@ fn serve(app: &mut App, rt: &tokio::runtime::Runtime, tx: &mpsc::UnboundedSender
                 if let Err(e) = l.save() {
                     app.error(&format!("The lists could not be saved: {e}"));
                 }
+            }
+            Out::Retry { net: id, generation, delay } => {
+                let tx = tx.clone();
+                rt.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = tx.send(Msg::Retry(id, generation));
+                });
             }
             Out::Bell => {
                 let _ = io::stdout().write_all(b"").and_then(|()| io::stdout().flush());

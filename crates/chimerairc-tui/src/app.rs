@@ -7,6 +7,7 @@ use crate::input::Input;
 use crate::listcmd::{self, Change};
 use crate::lists::Lists;
 use crate::{clock, text};
+use chimerairc_core::reconnect::{self, Backoff};
 use chimerairc_core::{ChatKind, Event, IgnoreRule};
 use chimerairc_lists::buddies;
 use chimerairc_lists::highlight::{self, Marks, Place};
@@ -106,6 +107,8 @@ pub enum NetState {
     Connecting,
     Online,
     Offline,
+    /// Lost, and waiting to try again.
+    Reconnecting,
 }
 
 pub struct Net {
@@ -121,6 +124,32 @@ pub struct Net {
     pub join: Vec<String>,
     /// Buddies known to be online here (lower case).
     pub online: HashSet<String>,
+    /// The user asked to disconnect: never reconnect on our own.
+    want_quit: bool,
+    /// The connection has been registered at least once (a server that never worked is not retried).
+    ever_registered: bool,
+    /// Waiting for a retry, or trying one.
+    retrying: bool,
+    /// Bumped whenever the user connects or disconnects, so a timer that is already running is ignored.
+    retry_gen: u32,
+    backoff: Backoff,
+    /// What was used to connect, kept in memory only so that a reconnect needs no questions.
+    last: Option<Last>,
+    /// Channels to join again after a reconnect.
+    rejoin: Vec<String>,
+}
+
+/// How the connection was made, for the next one.
+#[derive(Clone)]
+struct Last {
+    host: String,
+    port: u16,
+    tls: bool,
+    nick: String,
+    user: String,
+    realname: String,
+    sasl: Option<(String, Secret)>,
+    password: Option<Secret>,
 }
 
 /// A password. It prints as `***`, so it cannot get into a log or a test failure by accident.
@@ -175,6 +204,8 @@ pub enum Out {
     Watch(Vec<String>),
     /// Write the lists to their file.
     SaveLists(Lists),
+    /// Call `App::on_retry(net, generation)` after `delay`.
+    Retry { net: NetId, generation: u32, delay: std::time::Duration },
     /// Ring the terminal bell.
     Bell,
     Quit(NetId, Option<String>),
@@ -370,13 +401,13 @@ impl App {
             .bufs
             .get(self.active)
             .map(|b| b.net)
-            .filter(|id| matches!(self.net(*id).map(|n| n.state), Some(NetState::Idle | NetState::Offline)));
+            .filter(|id| matches!(self.net(*id).map(|n| n.state), Some(NetState::Idle | NetState::Offline | NetState::Reconnecting)));
         let id = match reuse {
             Some(id) => id,
             None => {
                 let id = self.next_net;
                 self.next_net += 1;
-                self.nets.push(Net { id, host: String::new(), port: 0, tls: true, nick: self.settings.nick.clone(), state: NetState::Idle, echo: false, join: Vec::new(), online: HashSet::new() });
+                self.nets.push(Net { id, host: String::new(), port: 0, tls: true, nick: self.settings.nick.clone(), state: NetState::Idle, echo: false, join: Vec::new(), online: HashSet::new(), want_quit: false, ever_registered: false, retrying: false, retry_gen: 0, backoff: Backoff::default(), last: None, rejoin: Vec::new() });
                 let at = self.bufs.len();
                 self.bufs.insert(at, Buffer::new(id, Kind::Status, &spec.host));
                 id
@@ -392,6 +423,14 @@ impl App {
             n.echo = false;
             n.join = join;
             n.online.clear();
+            // a connection the user asked for starts afresh (and stops any retry that is waiting)
+            n.want_quit = false;
+            n.ever_registered = false;
+            n.retrying = false;
+            n.retry_gen = n.retry_gen.wrapping_add(1);
+            n.backoff.reset();
+            n.last = None;
+            n.rejoin.clear();
         }
         let status = self.status_of(id);
         self.bufs[status].name = spec.host.clone();
@@ -401,17 +440,83 @@ impl App {
 
     /// Everything needed is known: start the connection.
     fn finish_connect(&mut self, p: Pending) {
-        let (nick, user, realname) = (self.settings.nick.clone(), self.settings.user.clone(), self.settings.realname.clone());
-        if let Some(n) = self.net_mut(p.net) {
-            n.state = NetState::Connecting;
-        }
-        let status = self.status_of(p.net);
-        let login = if p.sasl_pass.is_some() { ", logging in with SASL" } else { "" };
-        self.line(status, LineKind::Info, &format!("Connecting to {}:{} ({}{login})...", p.spec.host, p.spec.port, if p.spec.tls { "TLS" } else { "plaintext" }));
-        let (ignores, watch) = (ignorelist::rules(&self.lists.ignores), buddies::nicks(&self.lists.buddies));
         let sasl = p.spec.sasl.clone().zip(p.sasl_pass).map(|(account, pw)| (account, Secret(pw)));
         let password = p.server_pass.map(Secret);
-        self.out.push(Out::Connect { net: p.net, host: p.spec.host, port: p.spec.port, tls: p.spec.tls, nick, user, realname, ignores, watch, sasl, password });
+        let last = Last {
+            host: p.spec.host,
+            port: p.spec.port,
+            tls: p.spec.tls,
+            nick: self.settings.nick.clone(),
+            user: self.settings.user.clone(),
+            realname: self.settings.realname.clone(),
+            sasl,
+            password,
+        };
+        self.emit_connect(p.net, last.clone());
+        if let Some(n) = self.net_mut(p.net) {
+            n.last = Some(last); // in memory only, for reconnecting
+        }
+    }
+
+    /// Ask for the connection to be made and say so.
+    fn emit_connect(&mut self, net: NetId, last: Last) {
+        if let Some(n) = self.net_mut(net) {
+            n.state = NetState::Connecting;
+        }
+        let status = self.status_of(net);
+        let login = if last.sasl.is_some() { ", logging in with SASL" } else { "" };
+        self.line(status, LineKind::Info, &format!("Connecting to {}:{} ({}{login})...", last.host, last.port, if last.tls { "TLS" } else { "plaintext" }));
+        let (ignores, watch) = (ignorelist::rules(&self.lists.ignores), buddies::nicks(&self.lists.buddies));
+        self.out.push(Out::Connect { net, host: last.host, port: last.port, tls: last.tls, nick: last.nick, user: last.user, realname: last.realname, ignores, watch, sasl: last.sasl, password: last.password });
+    }
+
+    /// After a connection was lost: unless the user asked for it, or it never worked, try again after a growing delay.
+    fn schedule_retry(&mut self, id: NetId) {
+        let Some(n) = self.net_mut(id) else { return };
+        if n.want_quit || n.last.is_none() || !(n.ever_registered || n.retrying) {
+            n.retrying = false;
+            return;
+        }
+        n.retrying = true;
+        match n.backoff.next_delay(reconnect::random_unit()) {
+            Some(delay) => {
+                n.state = NetState::Reconnecting;
+                let (attempt, max, generation) = (n.backoff.attempts(), n.backoff.max_attempts(), n.retry_gen);
+                let text = format!("Reconnecting in {} s (attempt {attempt} of {max}). /disconnect stops it.", delay.as_secs().max(1));
+                self.net_lines(id, LineKind::Info, &text);
+                self.out.push(Out::Retry { net: id, generation, delay });
+            }
+            None => {
+                let max = n.backoff.max_attempts();
+                n.retrying = false;
+                n.last = None; // nothing more to try: forget the login too
+                self.net_lines(id, LineKind::Error, &format!("Giving up after {max} attempts to reconnect. Use /server to connect again."));
+            }
+        }
+    }
+
+    /// A retry timer ran out: connect again with the same login and rejoin the channels.
+    pub fn on_retry(&mut self, net: NetId, generation: u32) {
+        let job = self.net_mut(net).and_then(|n| {
+            let valid = n.retry_gen == generation && n.retrying && n.state == NetState::Reconnecting && !n.want_quit;
+            if !valid {
+                return None;
+            }
+            n.join = std::mem::take(&mut n.rejoin);
+            n.last.clone()
+        });
+        if let Some(last) = job {
+            self.emit_connect(net, last);
+        }
+    }
+
+    /// A line in every window of a network.
+    fn net_lines(&mut self, net: NetId, kind: LineKind, text: &str) {
+        for i in 0..self.bufs.len() {
+            if self.bufs[i].net == net {
+                self.line(i, kind, text);
+            }
+        }
     }
 
     /// The networks of the settings file.
@@ -539,6 +644,9 @@ impl App {
                 let join = self.net_mut(id).map(|n| {
                     n.nick = nick.clone();
                     n.state = NetState::Online;
+                    n.ever_registered = true;
+                    n.retrying = false;
+                    n.backoff.reset();
                     std::mem::take(&mut n.join)
                 });
                 self.status_line(id, LineKind::Info, &format!("Logged in as {nick}."));
@@ -551,7 +659,16 @@ impl App {
                     n.echo = enabled.iter().any(|c| c == "echo-message");
                 }
             }
-            Event::SaslResult { ok, text } => self.status_line(id, if ok { LineKind::Info } else { LineKind::Error }, &format!("SASL: {text}")),
+            Event::SaslResult { ok, text } => {
+                self.status_line(id, if ok { LineKind::Info } else { LineKind::Error }, &format!("SASL: {text}"));
+                if !ok {
+                    // a password that was refused is not tried again by a reconnect
+                    let forgot = self.net_mut(id).and_then(|n| n.last.as_mut()).is_some_and(|l| l.sasl.take().is_some());
+                    if forgot {
+                        self.status_line(id, LineKind::Info, "The password is forgotten; /server again to retry the login.");
+                    }
+                }
+            }
             Event::StsPolicy { .. } => {}
             Event::StsUpgrade { port } => self.status_line(id, LineKind::Info, &format!("The server asks for TLS on port {port}: /server <host>:{port} to use it.")),
             Event::Chat { source, target, text, kind, time, .. } => self.on_chat(id, &me, &source, &target, &text, kind, time.as_deref()),
@@ -743,7 +860,12 @@ impl App {
             }
             Event::Error { text } => self.status_line(id, LineKind::Error, &text),
             Event::Disconnected { reason } => {
+                // the channels that were open, for rejoining after a reconnect (read before the flags change)
+                let open: Vec<String> = self.bufs.iter().filter(|b| b.net == id && b.kind == Kind::Channel && b.joined).map(|b| b.name.clone()).collect();
                 if let Some(n) = self.net_mut(id) {
+                    if n.state == NetState::Online {
+                        n.rejoin = open;
+                    }
                     n.state = NetState::Offline;
                     n.online.clear();
                 }
@@ -757,6 +879,7 @@ impl App {
                         self.line(i, LineKind::Error, &line);
                     }
                 }
+                self.schedule_retry(id);
             }
             // not shown (yet)
             Event::Away { .. }
@@ -1072,10 +1195,26 @@ impl App {
                 self.connect(spec, Vec::new());
             }
             Command::Disconnect(why) => {
-                let live = self.net(cur).is_some_and(|n| matches!(n.state, NetState::Online | NetState::Connecting));
+                let state = self.net(cur).map(|n| n.state);
+                let live = matches!(state, Some(NetState::Online | NetState::Connecting));
+                let waiting = state == Some(NetState::Reconnecting);
+                if live || waiting {
+                    // the user wants out: no reconnecting, and the login is forgotten
+                    if let Some(n) = self.net_mut(cur) {
+                        n.want_quit = true;
+                        n.retrying = false;
+                        n.retry_gen = n.retry_gen.wrapping_add(1);
+                        n.last = None;
+                    }
+                }
                 if live {
                     let why = why.or_else(|| Some(self.settings.quit_msg.clone()).filter(|m| !m.is_empty()));
                     self.out.push(Out::Quit(cur, why));
+                } else if waiting {
+                    if let Some(n) = self.net_mut(cur) {
+                        n.state = NetState::Offline;
+                    }
+                    self.net_lines(cur, LineKind::Info, "Reconnecting cancelled.");
                 } else {
                     self.here(LineKind::Error, "Not connected.");
                 }
@@ -1466,10 +1605,10 @@ mod tests {
         a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
         a.on_net(1, Event::Members { channel: "#rust".into(), members: vec![("".into(), "me".into())] });
         a.on_net(1, Event::Disconnected { reason: "Ping timeout".into() });
-        assert_eq!(a.net(1).unwrap().state, NetState::Offline);
+        assert_eq!(a.net(1).unwrap().state, NetState::Reconnecting, "a connection that worked is retried");
         let b = &a.bufs[a.find(1, "#rust").unwrap()];
         assert!(!b.joined && b.members.is_empty());
-        assert!(b.lines.last().unwrap().text.contains("Ping timeout"));
+        assert!(b.lines.iter().any(|l| l.text.contains("Disconnected: Ping timeout")));
     }
 
     #[test]
@@ -1775,6 +1914,125 @@ mod tests {
         assert!(a.input.text().is_empty());
         a.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         assert!(a.take_out().contains(&Out::Exit));
+    }
+
+    /// A network that logged in with SASL and sits in #rust.
+    fn logged_in() -> App {
+        let mut a = app();
+        type_line(&mut a, "/server irc.test -sasl alice");
+        type_secret(&mut a, "hunter2");
+        a.take_out();
+        a.on_net(1, Event::Registered { nick: "me".into() });
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        a.take_out();
+        a
+    }
+
+    fn retry_of(out: &[Out]) -> Option<(u32, std::time::Duration)> {
+        out.iter().find_map(|o| if let Out::Retry { generation, delay, .. } = o { Some((*generation, *delay)) } else { None })
+    }
+
+    #[test]
+    fn a_lost_connection_is_retried_with_the_same_login_and_the_channels_come_back() {
+        let mut a = logged_in();
+        a.on_net(1, Event::Disconnected { reason: "Ping timeout".into() });
+        let out = a.take_out();
+        let (generation, delay) = retry_of(&out).expect("a retry is planned");
+        assert!((4..=6).contains(&delay.as_secs()), "the first delay is about 5 s: {delay:?}");
+        assert_eq!(a.net(1).unwrap().state, NetState::Reconnecting);
+        assert!(texts(&a, a.find(1, "#rust").unwrap()).iter().any(|t| t.starts_with("Reconnecting in") && t.contains("attempt 1 of 15")));
+        // the timer runs out
+        a.on_retry(1, generation);
+        match &a.take_out()[0] {
+            Out::Connect { sasl: Some((account, pw)), host, .. } => {
+                assert_eq!((account.as_str(), pw.expose(), host.as_str()), ("alice", "hunter2", "irc.test"), "no question is asked again");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(a.net(1).unwrap().state, NetState::Connecting);
+        assert!(a.prompt_view().is_none());
+        // once logged in again, the channels that were open are joined
+        a.on_net(1, Event::Registered { nick: "me".into() });
+        assert_eq!(sent(a.take_out()), ["JOIN #rust"]);
+        assert!(!all_text(&a).contains("hunter2"));
+    }
+
+    #[test]
+    fn the_delays_grow_and_in_the_end_it_gives_up_and_forgets_the_login() {
+        let mut a = logged_in();
+        let mut last_delay = std::time::Duration::ZERO;
+        for attempt in 1..=15 {
+            a.on_net(1, Event::Disconnected { reason: "refused".into() });
+            let (generation, delay) = retry_of(&a.take_out()).unwrap_or_else(|| panic!("attempt {attempt} is planned"));
+            if attempt <= 4 {
+                assert!(delay > last_delay.mul_f64(1.2), "{attempt}: {delay:?} after {last_delay:?}");
+            }
+            last_delay = delay;
+            a.on_retry(1, generation);
+            a.take_out();
+        }
+        a.on_net(1, Event::Disconnected { reason: "refused".into() });
+        assert!(retry_of(&a.take_out()).is_none(), "after 15 attempts it stops");
+        assert_eq!(a.net(1).unwrap().state, NetState::Offline);
+        assert!(all_text(&a).contains("Giving up after 15 attempts"));
+        assert!(a.net(1).unwrap().last.is_none(), "the password is forgotten");
+    }
+
+    #[test]
+    fn disconnecting_stops_everything_and_forgets_the_password() {
+        // while waiting for a retry
+        let mut a = logged_in();
+        a.on_net(1, Event::Disconnected { reason: "gone".into() });
+        let (generation, _) = retry_of(&a.take_out()).unwrap();
+        type_line(&mut a, "/disconnect");
+        assert_eq!(a.net(1).unwrap().state, NetState::Offline);
+        assert!(all_text(&a).contains("Reconnecting cancelled."));
+        a.on_retry(1, generation);
+        assert!(a.take_out().is_empty(), "the timer that was already running does nothing");
+        assert!(a.net(1).unwrap().last.is_none());
+        // while connected: the QUIT goes out, and the drop that follows is not retried
+        let mut b = logged_in();
+        type_line(&mut b, "/disconnect");
+        assert!(matches!(b.take_out().as_slice(), [Out::Quit(1, _)]));
+        b.on_net(1, Event::Disconnected { reason: "Client Quit".into() });
+        assert!(retry_of(&b.take_out()).is_none());
+        assert!(b.net(1).unwrap().last.is_none());
+        // a new /server afterwards asks again
+        type_line(&mut b, "/server irc.test -sasl alice");
+        assert!(b.prompt_view().is_some());
+    }
+
+    #[test]
+    fn a_server_that_never_worked_is_not_retried_and_a_new_server_command_cancels_a_retry() {
+        let mut a = app();
+        type_line(&mut a, "/server irc.test");
+        a.take_out();
+        a.on_net(1, Event::Disconnected { reason: "Connection refused".into() });
+        assert!(retry_of(&a.take_out()).is_none(), "it never registered");
+        let mut b = online();
+        b.take_out();
+        b.on_net(1, Event::Disconnected { reason: "gone".into() });
+        let (generation, _) = retry_of(&b.take_out()).unwrap();
+        type_line(&mut b, "/server other.test");
+        b.take_out();
+        b.on_retry(1, generation);
+        assert!(b.take_out().is_empty(), "the old timer is stale");
+        assert_eq!(b.nets.len(), 1, "the waiting window is used for the new server");
+    }
+
+    #[test]
+    fn a_refused_password_is_forgotten_but_the_connection_goes_on() {
+        let mut a = logged_in();
+        a.on_net(1, Event::SaslResult { ok: false, text: "SASL authentication failed".into() });
+        assert!(a.net(1).unwrap().last.as_ref().unwrap().sasl.is_none());
+        assert!(all_text(&a).contains("The password is forgotten"));
+        a.on_net(1, Event::Disconnected { reason: "x".into() });
+        let (generation, _) = retry_of(&a.take_out()).unwrap();
+        a.on_retry(1, generation);
+        match &a.take_out()[0] {
+            Out::Connect { sasl: None, .. } => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

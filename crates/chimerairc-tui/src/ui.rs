@@ -319,7 +319,7 @@ fn draw_buffers(f: &mut Frame, area: Rect, app: &App) {
         let left = fit(&label, room);
         let mut style = match (b.kind, state) {
             (Kind::Status, Some(NetState::Offline)) => Style::new().fg(Color::DarkGray),
-            (Kind::Status, Some(NetState::Connecting)) => Style::new().fg(Color::Yellow),
+            (Kind::Status, Some(NetState::Connecting | NetState::Reconnecting)) => Style::new().fg(Color::Yellow),
             (Kind::Status, _) => Style::new().add_modifier(Modifier::BOLD),
             (Kind::Channel, _) if !b.joined => Style::new().fg(Color::DarkGray),
             _ => Style::new(),
@@ -395,7 +395,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     if let Some(n) = net {
         let state = match n.state {
             NetState::Online => Style::new().bg(BAR).fg(Color::LightGreen),
-            NetState::Connecting => Style::new().bg(BAR).fg(Color::Yellow),
+            NetState::Connecting | NetState::Reconnecting => Style::new().bg(BAR).fg(Color::Yellow),
             NetState::Offline | NetState::Idle => Style::new().bg(BAR).fg(Color::Red),
         };
         bracketed(&mut spans, vec![Span::styled(n.host.clone(), state)]);
