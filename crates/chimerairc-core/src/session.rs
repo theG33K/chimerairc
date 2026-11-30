@@ -33,6 +33,7 @@ const WANTED_CAPS: &[&str] = &[
     "setname",
     "invite-notify",
     "labeled-response",
+    "draft/read-marker",
 ];
 
 /// The chat history capability, under its final name and its draft one. Only asked for when the
@@ -500,6 +501,7 @@ impl Session {
             "MODE" => self.on_mode(m),
             "TAGMSG" => self.on_tagmsg(m),
             "INVITE" => self.on_invite(m),
+            "MARKREAD" => self.on_markread(m),
             "SETNAME" => {
                 if let (Some(s), Some(realname)) = (&m.source, m.params.first()) {
                     self.emit(Event::SetName { nick: s.name.clone(), realname: realname.clone() });
@@ -1057,6 +1059,32 @@ impl Session {
             return;
         }
         self.emit(Event::Typing { nick: src.name.clone(), target: target.clone(), state });
+    }
+
+    /// `MARKREAD <target> timestamp=<time>` (or `*`): the server tells us where `target` was last read.
+    fn on_markread(&mut self, m: &Message) {
+        let Some(target) = m.params.first() else { return };
+        let time = m.params.get(1).and_then(|p| p.strip_prefix("timestamp=")).filter(|t| !t.is_empty()).map(str::to_owned);
+        self.emit(Event::ReadMarker { target: target.clone(), time });
+    }
+
+    /// Say that `target` has been read up to `time` (an ISO time as `server-time` writes it), for all our devices.
+    /// Needs `draft/read-marker`; returns whether it was sent.
+    pub fn mark_read(&mut self, target: &str, time: &str) -> bool {
+        if !self.enabled.contains("draft/read-marker") || time.is_empty() || time.contains(char::is_whitespace) {
+            return false;
+        }
+        self.outbox.push(Message::new("MARKREAD", &[target, &format!("timestamp={time}")]));
+        true
+    }
+
+    /// Ask where `target` was last read; the answer comes as `Event::ReadMarker`.
+    pub fn request_read_marker(&mut self, target: &str) -> bool {
+        if !self.enabled.contains("draft/read-marker") {
+            return false;
+        }
+        self.outbox.push(Message::new("MARKREAD", &[target]));
+        true
     }
 
     /// `INVITE <nick> <channel>`: someone invited us (or, with `invite-notify`, someone else to a channel we are in).

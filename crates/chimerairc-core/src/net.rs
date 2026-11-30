@@ -33,6 +33,7 @@ enum Cmd {
     Labeled(Message, String),
     Reply { target: String, msgid: String, text: String },
     React { target: String, msgid: String, emoji: String, remove: bool },
+    MarkRead(String, Option<String>),
     Quit(Option<String>),
 }
 
@@ -103,6 +104,11 @@ impl Client {
     /// React to the message `msgid` in `target` (or take the reaction back); sent only where the server carries the tags.
     pub fn react(&self, target: &str, msgid: &str, emoji: &str, remove: bool) -> bool {
         self.tx.send(Cmd::React { target: target.to_owned(), msgid: msgid.to_owned(), emoji: emoji.to_owned(), remove }).is_ok()
+    }
+
+    /// Tell the server `target` has been read up to `time` (`read-marker`), or with `None` ask where it was last read.
+    pub fn read_marker(&self, target: &str, time: Option<&str>) -> bool {
+        self.tx.send(Cmd::MarkRead(target.to_owned(), time.map(str::to_owned))).is_ok()
     }
 
     /// Send QUIT and close after the server hangs up (or a short grace period).
@@ -304,6 +310,13 @@ async fn run(
                     Some(Cmd::Send(m)) => write_msg(&mut wr, &m, ev_tx).await?,
                     Some(Cmd::Typing(target, state)) => {
                         session.typing(&target, state);
+                        pump(&mut session, &mut wr, ev_tx).await?;
+                    }
+                    Some(Cmd::MarkRead(target, time)) => {
+                        match time {
+                            Some(t) => session.mark_read(&target, &t),
+                            None => session.request_read_marker(&target),
+                        };
                         pump(&mut session, &mut wr, ev_tx).await?;
                     }
                     Some(Cmd::Labeled(m, label)) => {

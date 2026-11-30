@@ -32,7 +32,7 @@ ChimeraIRC keeps what made IRC clients of days past pleasant — MDI chat window
 | | |
 |---|---|
 | 🔒 **Secure by default** | TLS everywhere, SASL PLAIN / SCRAM-SHA-256 / EXTERNAL (client certificates), Strict Transport Security. **No password is ever stored**: you are asked each time. |
-| 📡 **IRCv3** | `server-time`, `message-tags`, `echo-message`, `extended-join`, `account-notify`, `away-notify`, `chghost`, `setname`, `batch` (netsplit summaries), `chathistory`, typing indicators, `MONITOR`, `invite-notify`, `labeled-response`, message replies and reactions. |
+| 📡 **IRCv3** | `server-time`, `message-tags`, `echo-message`, `extended-join`, `account-notify`, `away-notify`, `chghost`, `setname`, `batch` (netsplit summaries), `chathistory`, typing indicators, `MONITOR`, `invite-notify`, `labeled-response`, message replies and reactions, `read-marker` (a "new messages" line, synced between devices). |
 | 🪟 **Docked panes** | Servers, Events, Messages, Notices, URLs, Channels, Connections, Users, Buddies and Output panes; drag them to any edge, split, float, and save up to five layouts. |
 | 🎨 **Themes** | Light, Dark or follow Windows, all flat; choose your own chat colors and fonts. |
 | 💬 **Chat comforts** | Tab completion, highlights, clickable links (with a "where does this really go" hint), double-click a `#channel` or nick, find in window, log search, multi-line paste protection. |
@@ -177,7 +177,7 @@ To make the installer and the portable ZIP (into `dist\`), see [`packaging/READM
 
 ## 🧭 Roadmap
 
-See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what works today and what comes next (code signing, and ideas such as
+See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what works today and what comes next (ideas such as
 a Linux version).
 
 ## 📜 License

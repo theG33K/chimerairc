@@ -100,6 +100,8 @@ const UM_KICKBAN: usize = 2016;
 const UM_COPY: usize = 2020;
 const UM_SENDFILE: usize = 2006;
 const UM_DCCCHAT: usize = 2007;
+const UM_REPLY: usize = 2008;
+const UM_REACT: usize = 2009;
 const UM_IGNORE: usize = 2030;
 const UM_UNIGNORE: usize = 2031;
 const UM_BUDDY_ADD: usize = 2032;
@@ -125,6 +127,8 @@ pub enum UserAction {
     Unignore,
     SendFile,
     DccChat,
+    Reply,
+    React,
     AddBuddy,
     RemoveBuddy,
 }
@@ -354,6 +358,18 @@ pub fn focus_input(h: HWND) {
     if let Some(c) = child(h) {
         unsafe {
             let _ = SetFocus(c.input);
+        }
+    }
+}
+
+/// Put text in a window's entry box (the caret goes to the end) and the keyboard focus there.
+pub fn set_input_text(h: HWND, text: &str) {
+    if let Some(c) = child(h) {
+        set_text(c.input, text);
+        unsafe {
+            let _ = SetFocus(c.input);
+            send(c.input, EM_SETSEL, usize::MAX, -1);
+            send(c.input, EM_SETSEL, text.encode_utf16().count(), text.encode_utf16().count() as isize);
         }
     }
 }
@@ -2672,6 +2688,8 @@ unsafe fn user_menu(owner: HWND, x: i32, y: i32, op: bool, ignored: bool, buddy:
     };
     add(m, UM_QUERY, w!("&Query"));
     add(m, UM_WHOIS, w!("&Whois"));
+    add(m, UM_REPLY, w!("&Reply to Last Message"));
+    add(m, UM_REACT, w!("Rea&ct to Last Message..."));
     add(m, UM_SENDFILE, w!("Send &File..."));
     add(m, UM_DCCCHAT, w!("&DCC Chat"));
     let ctcp = CreatePopupMenu().ok()?;
@@ -2722,6 +2740,8 @@ unsafe fn user_menu(owner: HWND, x: i32, y: i32, op: bool, ignored: bool, buddy:
         UM_COPY => UserAction::CopyNick,
         UM_SENDFILE => UserAction::SendFile,
         UM_DCCCHAT => UserAction::DccChat,
+        UM_REPLY => UserAction::Reply,
+        UM_REACT => UserAction::React,
         UM_IGNORE => UserAction::Ignore,
         UM_UNIGNORE => UserAction::Unignore,
         UM_BUDDY_ADD => UserAction::AddBuddy,

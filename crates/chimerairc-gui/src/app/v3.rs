@@ -84,6 +84,77 @@ pub(super) fn on_invite(conn: u32, me: &str, by: &str, nick: &str, channel: &str
     scripts::event(conn, win, channel, "invite", &fields);
 }
 
+/// Is the window `h` the one being read: the front window of the program in use?
+fn being_read(h: Option<isize>) -> bool {
+    h.is_some_and(|h| ui::active_child() == Some(hw(h))) && ui::app_is_foreground()
+}
+
+/// A message arrived (or was sent) in a conversation. Puts a "new messages" line before the first one that arrives
+/// while the window is not being read, and keeps track of how far the conversation has been read.
+pub(super) fn arrived(conn: u32, key: &str, win: Option<isize>, time: Option<&str>, from_me: bool) {
+    let reading = from_me || being_read(win);
+    let line = with(|a| {
+        let c = a.conns.get_mut(&conn)?;
+        c.v3.note_time(key, time);
+        // our own message shows we are reading; it is told to the server by the next tick
+        Some(c.v3.needs_unread_line(key, reading))
+    });
+    if line == Some(true) {
+        if let Some(h) = win {
+            print_k(h, LineKind::Info, "* ---------- new messages ----------");
+        }
+    }
+}
+
+/// The server told us where a conversation was read up to.
+pub(super) fn marker(conn: u32, target: &str, time: Option<String>) {
+    let key = conversation_key(target, target);
+    with(|a| {
+        if let Some(c) = a.conns.get_mut(&conn) {
+            c.v3.set_marker(&key, time.as_deref());
+        }
+    });
+}
+
+/// Ask where `target` was last read (when a window is opened).
+pub(super) fn ask_marker(conn: u32, target: &str) {
+    with(|a| a.conns.get(&conn).and_then(|c| c.client.as_ref()).map(|c| c.read_marker(target, None)));
+}
+
+/// Where the "unread" line goes in `lines` of history for `target`: the index of the first unread line, if the
+/// server's marker is known.
+pub(super) fn unread_index(conn: u32, target: &str, times: &[Option<&str>]) -> Option<usize> {
+    let key = conversation_key(target, target);
+    let marker = with(|a| a.conns.get(&conn).and_then(|c| c.v3.marker_at_open(&key).map(str::to_owned)))?;
+    ircv3::first_unread(times, &marker)
+}
+
+/// A message of the conversation `target` has the time `time` (history lines count too).
+pub(super) fn note_time(conn: u32, target: &str, time: &str) {
+    let key = conversation_key(target, target);
+    with(|a| {
+        if let Some(c) = a.conns.get_mut(&conn) {
+            c.v3.note_time(&key, Some(time));
+        }
+    });
+}
+
+/// About once a second: the conversation being read is now read; tell the server (so other devices know).
+pub(super) fn read_tick() {
+    if !ui::app_is_foreground() {
+        return;
+    }
+    let Some((conn, name, kind)) = ui::active_child().and_then(|h| ui::child(h).map(|c| (c.conn, c.name.clone(), c.kind))) else { return };
+    if !matches!(kind, Kind::Channel | Kind::Query) {
+        return;
+    }
+    let key = name.to_lowercase();
+    let time = with(|a| a.conns.get_mut(&conn).and_then(|c| c.v3.read_up_to(&key)));
+    if let Some(t) = time {
+        with(|a| a.conns.get(&conn).and_then(|c| c.client.as_ref()).map(|c| c.read_marker(&name, Some(&t))));
+    }
+}
+
 /// A reaction was added (or taken back).
 pub(super) fn on_react(conn: u32, me: &str, nick: &str, target: &str, msgid: &str, emoji: &str, remove: bool) {
     let mine = eq_ic(nick, me);
@@ -180,6 +251,19 @@ pub(super) fn react_command(h: HWND, rest: &str, remove: bool) {
     with(|a| a.conns.get(&conn).and_then(|c| c.client.as_ref()).map(|c| c.react(&name, &original.msgid, emoji, remove)));
     if !echo {
         print_k(raw(h), LineKind::Info, &ircv3::reaction_line(&me, true, emoji, remove, Some(&original)));
+    }
+}
+
+/// The nick menu's "React": ask for the reaction (a thumbs up to start with), then send it.
+pub(super) fn react_dialog(h: HWND, nick: &str) {
+    let fields = [
+        Field::note(&format!("React to {nick}'s latest message in this window. Write an emoji, for example 👍 ❤ 😂 🎉.")),
+        Field::text("Reaction", "👍"),
+    ];
+    let Some(v) = dialogs::show(ui::frame(), &format!("React to {nick}"), &fields) else { return };
+    let emoji = v[1].trim();
+    if !emoji.is_empty() {
+        react_command(h, &format!("{nick} {emoji}"), false);
     }
 }
 

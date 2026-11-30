@@ -1,10 +1,12 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+> **Status: on hold. ChimeraIRC's releases are not code-signed.** An application to the
+> [SignPath Foundation](https://signpath.org)'s free program for open-source projects was declined for now because the
+> project has no active user base yet. Windows SmartScreen may therefore say "unknown publisher": choose **More info >
+> Run anyway**. Signing will be looked at again when the project has more users, or when another option is available.
+> The release workflow and the notes in `packaging/signpath/` are kept ready for that day.
 
-> **Status:** the signing set-up is being arranged (see `packaging/signpath/README.md`). Until it is finished, releases
-> are not signed and Windows SmartScreen may say "unknown publisher". This line is removed from here once the
-> releases are signed.
+What follows is the policy the project intends to follow once releases are signed.
 
 ## What is signed
 

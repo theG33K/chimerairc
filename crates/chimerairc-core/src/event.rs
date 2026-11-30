@@ -88,6 +88,8 @@ pub enum Event {
     Nick { old: String, new: String },
     /// `setname`: `nick` changed their real name.
     SetName { nick: String, realname: String },
+    /// `read-marker`: where `target` was last read (on any of our devices); `None` when the server has no marker.
+    ReadMarker { target: String, time: Option<String> },
     /// `invite-notify` (or an invitation to us): `by` invited `nick` to `channel`.
     Invite { by: String, nick: String, channel: String },
     /// A reaction (`+draft/react`, or `+draft/unreact` when `remove`) from `nick` to the message `msgid` in `target`.

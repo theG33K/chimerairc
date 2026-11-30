@@ -625,3 +625,40 @@ fn our_replies_and_reactions_are_sent_only_where_the_server_allows_the_tags() {
     }
     assert!(wire(&mut s).is_empty());
 }
+
+// ------------------------------------------------------------------------------- read markers
+
+#[test]
+fn the_read_marker_capability_is_asked_for_and_markers_are_reported() {
+    let mut s = Session::new(Config::new("h", "me"));
+    s.start();
+    s.take_outbox();
+    feed(&mut s, ":srv CAP * LS :draft/read-marker message-tags");
+    assert!(wire(&mut s).contains(&"CAP REQ draft/read-marker".to_owned()));
+    let mut s = caps_session("draft/read-marker", "");
+    feed(&mut s, ":srv MARKREAD #c timestamp=2024-05-05T10:00:00.000Z");
+    feed(&mut s, ":srv MARKREAD bob *");
+    feed(&mut s, ":srv MARKREAD");
+    let got: Vec<_> = s.take_events().into_iter().filter_map(|e| match e {
+        Event::ReadMarker { target, time } => Some((target, time)),
+        _ => None,
+    }).collect();
+    assert_eq!(got, vec![
+        ("#c".to_string(), Some("2024-05-05T10:00:00.000Z".to_string())),
+        ("bob".to_string(), None),
+    ]);
+}
+
+#[test]
+fn we_tell_the_server_what_we_have_read_only_when_it_has_the_capability() {
+    let mut s = caps_session("draft/read-marker", "");
+    assert!(s.mark_read("#c", "2024-05-05T10:00:00.000Z"));
+    assert!(s.request_read_marker("#c"));
+    assert!(!s.mark_read("#c", ""));
+    assert!(!s.mark_read("#c", "bad time"));
+    assert_eq!(wire(&mut s), ["MARKREAD #c timestamp=2024-05-05T10:00:00.000Z", "MARKREAD #c"]);
+    let mut s = caps_session("message-tags", "");
+    assert!(!s.mark_read("#c", "2024-05-05T10:00:00.000Z"));
+    assert!(!s.request_read_marker("#c"));
+    assert!(wire(&mut s).is_empty());
+}

@@ -205,6 +205,8 @@ pub fn user_action(h: HWND, action: ui::UserAction, nick: String) {
     match action {
         SendFile => return dcc::send_file_dialog(h, conn, &nick),
         DccChat => return dcc::chat_start(h, conn, &nick),
+        Reply => return ui::set_input_text(h, &format!("/reply {nick} ")),
+        React => return v3::react_dialog(h, &nick),
         Ignore => return ignore_add(h, conn, &nick),
         Unignore => return ignore_remove(h, &nick),
         AddBuddy => return buddy_add(h, &nick, ""),
@@ -247,7 +249,7 @@ pub fn user_action(h: HWND, action: ui::UserAction, nick: String) {
     };
     match action {
         Whois => {
-            send(conn, Message::new("WHOIS", &[&nick]));
+            v3::send_from(h, conn, Message::new("WHOIS", &[&nick]));
         }
         CtcpVersion => ctcp("VERSION"),
         CtcpPing => ctcp("PING"),
@@ -262,7 +264,7 @@ pub fn user_action(h: HWND, action: ui::UserAction, nick: String) {
             ban();
             kick();
         }
-        Query | CopyNick | Ignore | Unignore | SendFile | DccChat | AddBuddy | RemoveBuddy => {}
+        Query | CopyNick | Ignore | Unignore | SendFile | DccChat | Reply | React | AddBuddy | RemoveBuddy => {}
     }
 }
 
@@ -2880,6 +2882,7 @@ pub fn send_typing(conn: u32, target: &str, state: chimerairc_core::TypingState)
 
 /// Once a second: our pauses in typing, and other people's typing that ran out.
 pub fn typing_tick() {
+    v3::read_tick();
     let ids: Vec<u32> = with(|a| a.conns.keys().copied().collect());
     let mut changed = false;
     for id in ids {
@@ -3550,9 +3553,17 @@ fn show_history(conn: u32, target: &str, lines: Vec<chimerairc_core::HistoryLine
             }
         });
     }
+    if let Some(t) = fresh.iter().filter_map(|l| l.time.as_deref()).max() {
+        v3::note_time(conn, target, t);
+    }
     let stamps = with(|a| a.settings.timestamps);
     print(h, &format!("* --- {} line{} of history for {target} ---", fresh.len(), if fresh.len() == 1 { "" } else { "s" }));
-    for l in &fresh {
+    let times: Vec<Option<&str>> = fresh.iter().map(|l| l.time.as_deref()).collect();
+    let unread_at = v3::unread_index(conn, target, &times);
+    for (i, l) in fresh.iter().enumerate() {
+        if unread_at == Some(i) {
+            print(h, "* ---------- new messages (since you last read) ----------");
+        }
         let who = &l.source.name;
         let line = match l.kind {
             ChatKind::Message => format!("<{who}> {}", l.text),
@@ -3682,6 +3693,7 @@ fn on_event(conn: u32, ev: Event) {
             server_print(conn, &format!("* SASL {}: {text}", if ok { "succeeded" } else { "failed" }));
         }
         Event::Label { label } => v3::label(conn, label),
+        Event::ReadMarker { target, time } => v3::marker(conn, &target, time),
         Event::Invite { by, nick, channel } => v3::on_invite(conn, &me, &by, &nick, &channel),
         Event::React { nick, target, msgid, emoji, remove } => v3::on_react(conn, &me, &nick, &target, &msgid, &emoji, remove),
         Event::Chat { source, target, text, kind, msgid, time, reply_to } => {
@@ -3693,6 +3705,12 @@ fn on_event(conn: u32, ev: Event) {
                 with(|a| a.conns.get_mut(&conn).map(|c| c.seen.mark(id)));
             }
             let from_me = eq_ic(&source.name, &me);
+            if kind != ChatKind::Notice {
+                let peer = if from_me { target.as_str() } else { source.name.as_str() };
+                let key = v3::conversation_key(&target, peer);
+                let win = if is_channel(&target) { window_for(conn, Kind::Channel, &target, false) } else { window_for(conn, Kind::Query, peer, false) };
+                v3::arrived(conn, &key, win, time.as_deref(), from_me);
+            }
             // someone who speaks is no longer typing
             if !from_me && kind != ChatKind::Notice {
                 let tw = if is_channel(&target) {
@@ -3810,6 +3828,7 @@ fn on_event(conn: u32, ev: Event) {
                     }
                     print(h, &format!("* Now talking on {channel}"));
                 }
+                v3::ask_marker(conn, &channel);
                 scripts::event(conn, window_for(conn, Kind::Channel, &channel, false), &channel, "join", &[("nick", me.as_str().into()), ("channel", channel.as_str().into()), ("mine", true.into())]);
             } else if let Some(h) = window_for(conn, Kind::Channel, &channel, false) {
                 // extended-join: who they are logged in as, and their real name
