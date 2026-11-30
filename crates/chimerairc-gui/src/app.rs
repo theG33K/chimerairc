@@ -557,7 +557,12 @@ pub fn refresh_status() {
         None => ("Ready".to_owned(), String::new(), String::new()),
     };
     let typing = if with(|a| a.settings.typing_show) { ui::active_child().map(ui::typing_text).unwrap_or_default() } else { String::new() };
-    ui::set_status(0, &if typing.is_empty() { state } else { format!("{state}    {typing}") });
+    let state = if typing.is_empty() { state } else { format!("{state}    {typing}") };
+    let state = match UPDATE_NOTICE.lock().unwrap().as_deref() {
+        Some(v) => format!("{state}    |    ChimeraIRC {v} is available: Help > Check for Updates"),
+        None => state,
+    };
+    ui::set_status(0, &state);
     ui::set_status(1, &nick);
     ui::set_status(2, &host);
 }
@@ -602,6 +607,9 @@ const UPDATE_REPO: &str = "theG33K/chimerairc";
 
 /// The answer of the check that is on its way: (the user asked for it, what was found).
 static UPDATE_ANSWER: Mutex<Option<(bool, Result<chimerairc_core::update::Outcome, String>)>> = Mutex::new(None);
+
+/// The newer version found by the last check, shown in the status bar until the program is replaced.
+static UPDATE_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 
 /// The version the program says it is (a test can pretend with `CHIMERAIRC_TEST_VERSION`).
 fn current_version() -> String {
@@ -690,6 +698,12 @@ pub fn update_answer() {
             a.settings.save();
         });
     }
+    match &result {
+        Ok(Outcome::Newer(r)) => *UPDATE_NOTICE.lock().unwrap() = Some(r.tag.trim_start_matches(['v', 'V']).to_owned()),
+        Ok(_) => *UPDATE_NOTICE.lock().unwrap() = None,
+        Err(_) => {} // keep what an earlier check found
+    }
+    refresh_status();
     match result {
         Ok(Outcome::Newer(r)) => {
             let kind = if r.prerelease { " (pre-release)" } else { "" };
