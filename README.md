@@ -166,6 +166,23 @@ To make the installer and the portable ZIP (into `dist\`), see [`packaging/READM
 .\packaging\build-installer.ps1
 ```
 
+## 🐧 Terminal version (Linux, in progress)
+
+`chimerairc-tui` is a text-mode client on the same engine, for Linux and other terminals (it also runs in Windows Terminal).
+It is early: connecting with TLS, channel and private windows, a nick list with ranks, scrollback, history, Tab completion
+and the everyday commands. DCC, scripting, sounds, SASL and most settings are not there yet.
+
+```sh
+cargo run -p chimerairc-tui -- irc.libera.chat --nick yourname --join '#rust'
+```
+
+On Linux, `rust-toolchain.toml` pins the Windows toolchain; if rustup tries to install it, run with `RUSTUP_TOOLCHAIN=stable`
+(or use your distribution's `rust` package, which ignores it). Type `/help` inside for the commands. Keys: <kbd>Tab</kbd> completes, <kbd>PgUp</kbd>/<kbd>PgDn</kbd> scroll,
+<kbd>Ctrl</kbd>+<kbd>P</kbd>/<kbd>Ctrl</kbd>+<kbd>N</kbd> or <kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd> switch windows,
+<kbd>F2</kbd>/<kbd>F3</kbd> hide the window and nick lists, <kbd>Ctrl</kbd>+<kbd>Q</kbd> quits. Settings go in
+`~/.config/chimerairc/tui.ini`: `nick=`, `user=`, `realname=`, `quit_msg=` and one `connect=host port tls|plain #chan,#chan`
+line for each network to join at start.
+
 ## 🗂️ Project layout
 
 | Path | Purpose |
@@ -173,6 +190,7 @@ To make the installer and the portable ZIP (into `dist\`), see [`packaging/READM
 | `crates/chimerairc-proto` | IRC wire protocol: message parse/encode, IRCv3 tags, CTCP. No I/O. |
 | `crates/chimerairc-core` | Client engine: sans-IO `Session` (CAP, SASL, ISUPPORT, channel state), the TLS transport, DCC, port mapping. |
 | `crates/chimerairc-gui` | The native Win32 program (`chimerairc.exe`). |
+| `crates/chimerairc-tui` | The terminal program (`chimerairc-tui`), built on the same engine. |
 | `packaging/` | Installer (WiX), portable ZIP and icon scripts. |
 | `docs/ROADMAP.md` | What works today, what comes next, and ideas. |
 | `docs/SCRIPTING.md` | Writing Lua scripts. |

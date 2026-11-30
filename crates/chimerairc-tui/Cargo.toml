@@ -1,0 +1,21 @@
+[package]
+name = "chimerairc-tui"
+description = "ChimeraIRC - an IRC client for the terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "chimerairc-tui"
+path = "src/main.rs"
+
+[dependencies]
+chimerairc-proto = { path = "../chimerairc-proto" }
+chimerairc-core = { path = "../chimerairc-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+ratatui = "0.30"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

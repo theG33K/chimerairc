@@ -1,0 +1,26 @@
+name: linux
+
+# Builds and tests the engine and the terminal client on Linux for every change.
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "Cargo.toml", "Cargo.lock", ".github/workflows/linux.yml"]
+  pull_request:
+    paths: ["crates/**", "Cargo.toml", "Cargo.lock", ".github/workflows/linux.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml pins the Windows (GNU) toolchain for the Windows build
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the engine and the terminal client
+        run: cargo test -p chimerairc-proto -p chimerairc-core -p chimerairc-tui
+      - name: Build the terminal client
+        run: cargo build --release -p chimerairc-tui

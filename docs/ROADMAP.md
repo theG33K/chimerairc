@@ -53,12 +53,15 @@ Where the project is and where it is going. These are plans and ideas, not promi
 
 ## 🔜 Next
 
-Nothing is queued right now: see the ideas below.
+**Terminal / Linux version** (`chimerairc-tui`), in progress: it connects with TLS, has channel and private windows, a
+nick list, scrollback, input history, Tab completion and the common commands. Still to do: SASL and server passwords,
+automatic reconnect, ignore and buddy lists, highlights and sounds, IRC colours, the IRCv3 extras (replies, reactions, read
+markers, metadata), DCC, the ident server, Lua scripts, a shared settings file with the Windows program, and release
+packages.
 
 ## 💡 Ideas
 
-- A **Linux version**. The protocol and engine crates (`chimerairc-proto`, `chimerairc-core`) contain no Windows-specific
-  code; a new front end would sit on top of them.
+- A **Linux version**, started as a terminal program (`chimerairc-tui`) on the same engine crates; see the next section.
 - 32-bit Windows and ARM64 builds
 - More IRCv3 as servers take it up
 - **Code signing**, on hold: SignPath's free program declined the project for now (no active user base yet), so releases stay

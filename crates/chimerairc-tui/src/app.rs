@@ -1,0 +1,1207 @@
+//! The state of the program and what happens to it: keys in, network events in, lines and messages out.
+//! Nothing in here touches the terminal or the network, so the tests can drive all of it.
+
+use crate::command::{self, Command, ServerSpec};
+use crate::config::Settings;
+use crate::input::Input;
+use crate::{clock, text};
+use chimerairc_core::{ChatKind, Event};
+use chimerairc_proto::{format, Message, Source};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+pub type NetId = u32;
+
+/// Lines kept per window.
+const SCROLLBACK: usize = 5000;
+/// Longest piece of text sent in one message (the server's limit is about 512 bytes for the whole line).
+const MAX_TEXT: usize = 380;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Status,
+    Channel,
+    Query,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LineKind {
+    Chat,
+    Action,
+    Notice,
+    Info,
+    Error,
+    Join,
+    Part,
+}
+
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub time: String,
+    pub kind: LineKind,
+    pub nick: String,
+    pub text: String,
+    /// Says our nick (or is a private message): drawn so that it stands out.
+    pub mention: bool,
+    /// Written by us.
+    pub mine: bool,
+}
+
+pub struct Buffer {
+    pub net: NetId,
+    pub kind: Kind,
+    pub name: String,
+    pub lines: Vec<Line>,
+    pub unread: u32,
+    pub mention: bool,
+    pub topic: Option<String>,
+    /// `(rank symbol or "", nick)`, best rank first.
+    pub members: Vec<(String, String)>,
+    pub joined: bool,
+    /// Rows scrolled up from the newest line.
+    pub scroll: usize,
+    /// Channel mode letters that are set (flags only, no lists or ranks).
+    pub modes: String,
+    /// How far the nick list is scrolled down.
+    pub nick_scroll: usize,
+}
+
+impl Buffer {
+    fn new(net: NetId, kind: Kind, name: &str) -> Buffer {
+        Buffer { net, kind, name: name.to_owned(), lines: Vec::new(), unread: 0, mention: false, topic: None, members: Vec::new(), joined: false, scroll: 0, modes: String::new(), nick_scroll: 0 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NetState {
+    Idle,
+    Connecting,
+    Online,
+    Offline,
+}
+
+pub struct Net {
+    pub id: NetId,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub nick: String,
+    pub state: NetState,
+    /// The server sends our own messages back to us (`echo-message`), so we do not show them ourselves.
+    pub echo: bool,
+    /// Channels to join once registered.
+    pub join: Vec<String>,
+}
+
+/// What the program has to do in the world outside, in the order it was asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    Connect { net: NetId, host: String, port: u16, tls: bool, nick: String, user: String, realname: String },
+    Send(NetId, Message),
+    Quit(NetId, Option<String>),
+    Exit,
+}
+
+pub struct App {
+    pub nets: Vec<Net>,
+    pub bufs: Vec<Buffer>,
+    pub active: usize,
+    pub input: Input,
+    pub show_nicks: bool,
+    pub show_buffers: bool,
+    pub settings: Settings,
+    /// Rows of the chat area at the last draw (the size of a page).
+    pub page: usize,
+    out: Vec<Out>,
+    next_net: NetId,
+}
+
+pub fn is_channel(name: &str) -> bool {
+    name.starts_with(['#', '&', '+', '!'])
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// Does `text` mention `nick` as a word?
+fn mentions(text: &str, nick: &str) -> bool {
+    if nick.is_empty() {
+        return false;
+    }
+    let (t, n) = (text.to_lowercase(), nick.to_lowercase());
+    let word = |c: char| c.is_alphanumeric() || "[]\\`_^{|}-".contains(c);
+    t.match_indices(&n).any(|(i, m)| {
+        let before = t[..i].chars().next_back().is_none_or(|c| !word(c));
+        let after = t[i + m.len()..].chars().next().is_none_or(|c| !word(c));
+        before && after
+    })
+}
+
+pub const HELP: &[&str] = &[
+    "Commands: /server host[:port] [-plain]  /join #chan  /part  /msg nick text  /query nick  /me text  /nick new",
+    "          /topic [text]  /kick nick  /mode ...  /whois nick  /away [why]  /list  /names  /invite nick",
+    "          /raw line  /close  /clear  /window n  /disconnect  /quit [message]",
+    "Keys: Tab complete   PgUp/PgDn scroll   Ctrl-P/Ctrl-N or Alt-Left/Alt-Right switch window   Alt-1..9 window n",
+    "      F2 window list   F3 nick list   F11/F12 scroll the nick list   Ctrl-Q quit   Up/Down history   Ctrl-W/U/K delete word/before/after",
+];
+
+impl App {
+    pub fn new(settings: Settings) -> App {
+        let mut app = App {
+            nets: Vec::new(),
+            bufs: vec![Buffer::new(0, Kind::Status, "chimerairc")],
+            active: 0,
+            input: Input::default(),
+            show_nicks: true,
+            show_buffers: true,
+            settings,
+            page: 10,
+            out: Vec::new(),
+            next_net: 1,
+        };
+        app.line(0, LineKind::Info, concat!("ChimeraIRC ", env!("CARGO_PKG_VERSION"), " (terminal). Type /help for the commands, /server <host> to connect."));
+        app
+    }
+
+    pub fn take_out(&mut self) -> Vec<Out> {
+        std::mem::take(&mut self.out)
+    }
+
+    // ---- lookups ---------------------------------------------------------------------------------------------
+
+    pub fn net(&self, id: NetId) -> Option<&Net> {
+        self.nets.iter().find(|n| n.id == id)
+    }
+
+    fn net_mut(&mut self, id: NetId) -> Option<&mut Net> {
+        self.nets.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn active_buf(&self) -> &Buffer {
+        &self.bufs[self.active]
+    }
+
+    fn find(&self, net: NetId, name: &str) -> Option<usize> {
+        self.bufs.iter().position(|b| b.net == net && b.kind != Kind::Status && same(&b.name, name))
+    }
+
+    fn status_of(&self, net: NetId) -> usize {
+        self.bufs.iter().position(|b| b.net == net && b.kind == Kind::Status).unwrap_or(0)
+    }
+
+    /// The window for `name` on `net`, made (after the last window of that network) if it does not exist yet.
+    fn ensure(&mut self, net: NetId, kind: Kind, name: &str) -> usize {
+        if let Some(i) = self.find(net, name) {
+            return i;
+        }
+        let at = self.bufs.iter().rposition(|b| b.net == net).map_or(self.bufs.len(), |i| i + 1);
+        self.bufs.insert(at, Buffer::new(net, kind, name));
+        if self.active >= at {
+            self.active += 1;
+        }
+        at
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        if idx < self.bufs.len() {
+            self.active = idx;
+            let b = &mut self.bufs[idx];
+            b.unread = 0;
+            b.mention = false;
+            b.scroll = 0;
+        }
+    }
+
+    fn select_offset(&mut self, delta: isize) {
+        let n = self.bufs.len() as isize;
+        self.select((self.active as isize + delta).rem_euclid(n) as usize);
+    }
+
+    // ---- lines -----------------------------------------------------------------------------------------------
+
+    fn push(&mut self, idx: usize, line: Line) {
+        let active = idx == self.active;
+        let b = &mut self.bufs[idx];
+        let counts = matches!(line.kind, LineKind::Chat | LineKind::Action | LineKind::Notice) && !line.mine;
+        if !active && counts {
+            b.unread += 1;
+            b.mention |= line.mention;
+        }
+        b.lines.push(line);
+        if b.lines.len() > SCROLLBACK {
+            b.lines.drain(..b.lines.len() - SCROLLBACK + SCROLLBACK / 10);
+        }
+        if b.scroll > 0 {
+            b.scroll += 1; // keep what is being read where it is
+        }
+    }
+
+    fn line(&mut self, idx: usize, kind: LineKind, text: &str) {
+        self.push(idx, Line { time: clock::now_hhmm(), kind, nick: String::new(), text: format::strip(text), mention: false, mine: false });
+    }
+
+    fn status_line(&mut self, net: NetId, kind: LineKind, text: &str) {
+        let i = self.status_of(net);
+        self.line(i, kind, text);
+    }
+
+    fn here(&mut self, kind: LineKind, text: &str) {
+        let i = self.active;
+        self.line(i, kind, text);
+    }
+
+    // ---- network -----------------------------------------------------------------------------------------------
+
+    /// Connect to `spec`; the active window's network is used again if it is not connected.
+    pub fn connect(&mut self, spec: ServerSpec, join: Vec<String>) {
+        let reuse = self
+            .bufs
+            .get(self.active)
+            .map(|b| b.net)
+            .filter(|id| matches!(self.net(*id).map(|n| n.state), Some(NetState::Idle | NetState::Offline)));
+        let id = match reuse {
+            Some(id) => id,
+            None => {
+                let id = self.next_net;
+                self.next_net += 1;
+                self.nets.push(Net { id, host: String::new(), port: 0, tls: true, nick: self.settings.nick.clone(), state: NetState::Idle, echo: false, join: Vec::new() });
+                let at = self.bufs.len();
+                self.bufs.insert(at, Buffer::new(id, Kind::Status, &spec.host));
+                id
+            }
+        };
+        let (nick, user, realname) = (self.settings.nick.clone(), self.settings.user.clone(), self.settings.realname.clone());
+        if let Some(n) = self.net_mut(id) {
+            n.host = spec.host.clone();
+            n.port = spec.port;
+            n.tls = spec.tls;
+            n.nick = nick.clone();
+            n.state = NetState::Connecting;
+            n.echo = false;
+            n.join = join;
+        }
+        let status = self.status_of(id);
+        self.bufs[status].name = spec.host.clone();
+        self.select(status);
+        self.line(status, LineKind::Info, &format!("Connecting to {}:{} ({})...", spec.host, spec.port, if spec.tls { "TLS" } else { "plaintext" }));
+        self.out.push(Out::Connect { net: id, host: spec.host, port: spec.port, tls: spec.tls, nick, user, realname });
+    }
+
+    /// The networks of the settings file.
+    pub fn autoconnect(&mut self) {
+        for c in self.settings.connects.clone() {
+            self.connect(ServerSpec { host: c.host, port: c.port, tls: c.tls }, c.join);
+        }
+    }
+
+    fn send(&mut self, net: NetId, cmd: &str, params: &[&str]) {
+        self.out.push(Out::Send(net, Message::new(cmd, params)));
+    }
+
+    pub fn on_net(&mut self, id: NetId, ev: Event) {
+        if self.net(id).is_none() {
+            return;
+        }
+        let me = self.net(id).map(|n| n.nick.clone()).unwrap_or_default();
+        match ev {
+            Event::Connected => self.status_line(id, LineKind::Info, "Connected. Logging in..."),
+            Event::Registered { nick } => {
+                let join = self.net_mut(id).map(|n| {
+                    n.nick = nick.clone();
+                    n.state = NetState::Online;
+                    std::mem::take(&mut n.join)
+                });
+                self.status_line(id, LineKind::Info, &format!("Logged in as {nick}."));
+                for ch in join.unwrap_or_default() {
+                    self.send(id, "JOIN", &[&ch]);
+                }
+            }
+            Event::CapsEnabled { enabled } => {
+                if let Some(n) = self.net_mut(id) {
+                    n.echo = enabled.iter().any(|c| c == "echo-message");
+                }
+            }
+            Event::SaslResult { ok, text } => self.status_line(id, if ok { LineKind::Info } else { LineKind::Error }, &format!("SASL: {text}")),
+            Event::StsPolicy { .. } => {}
+            Event::StsUpgrade { port } => self.status_line(id, LineKind::Info, &format!("The server asks for TLS on port {port}: /server <host>:{port} to use it.")),
+            Event::Chat { source, target, text, kind, time, .. } => self.on_chat(id, &me, &source, &target, &text, kind, time.as_deref()),
+            Event::History { target, lines } => {
+                let idx = self.ensure(id, if is_channel(&target) { Kind::Channel } else { Kind::Query }, &target);
+                for l in lines {
+                    let kind = match l.kind {
+                        ChatKind::Message => LineKind::Chat,
+                        ChatKind::Notice => LineKind::Notice,
+                        ChatKind::Action => LineKind::Action,
+                    };
+                    let time = l.time.as_deref().and_then(clock::iso_to_hhmm).unwrap_or_default();
+                    let text = format::strip(&l.text);
+                    self.push(idx, Line { time, kind, nick: l.source.name.clone(), text, mention: false, mine: same(&l.source.name, &me) });
+                }
+            }
+            Event::Ctcp { source, ctcp, reply, .. } => {
+                let what = if reply { "CTCP reply" } else { "CTCP" };
+                self.here_or_status(id, LineKind::Info, &format!("{what} {} {} from {}", ctcp.command, ctcp.args, source.name));
+            }
+            Event::Join { channel, nick, .. } => {
+                if same(&nick, &me) {
+                    let idx = self.ensure(id, Kind::Channel, &channel);
+                    self.bufs[idx].joined = true;
+                    self.bufs[idx].members.clear();
+                    self.bufs[idx].modes.clear();
+                    self.select(idx);
+                    self.line(idx, LineKind::Join, &format!("You joined {channel}"));
+                    self.send(id, "MODE", &[&channel]);
+                } else if let Some(idx) = self.find(id, &channel) {
+                    self.line(idx, LineKind::Join, &format!("{nick} joined"));
+                }
+            }
+            Event::Part { channel, nick, reason } => {
+                if let Some(idx) = self.find(id, &channel) {
+                    let why = reason.filter(|r| !r.is_empty()).map(|r| format!(" ({r})")).unwrap_or_default();
+                    if same(&nick, &me) {
+                        self.bufs[idx].joined = false;
+                        self.bufs[idx].members.clear();
+                        self.line(idx, LineKind::Part, &format!("You left {channel}{why}"));
+                    } else {
+                        self.line(idx, LineKind::Part, &format!("{nick} left{why}"));
+                    }
+                }
+            }
+            Event::Quit { nick, reason, channels } => {
+                let why = reason.filter(|r| !r.is_empty()).map(|r| format!(" ({})", format::strip(&r))).unwrap_or_default();
+                for ch in channels {
+                    if let Some(idx) = self.find(id, &ch) {
+                        self.line(idx, LineKind::Part, &format!("{nick} quit{why}"));
+                    }
+                }
+                if let Some(idx) = self.find(id, &nick) {
+                    self.line(idx, LineKind::Part, &format!("{nick} quit{why}"));
+                }
+            }
+            Event::Kick { channel, by, victim, reason } => {
+                if let Some(idx) = self.find(id, &channel) {
+                    let why = reason.filter(|r| !r.is_empty()).map(|r| format!(" ({})", format::strip(&r))).unwrap_or_default();
+                    if same(&victim, &me) {
+                        self.bufs[idx].joined = false;
+                        self.bufs[idx].members.clear();
+                        self.line(idx, LineKind::Part, &format!("{by} kicked you from {channel}{why}"));
+                    } else {
+                        self.line(idx, LineKind::Part, &format!("{by} kicked {victim}{why}"));
+                    }
+                }
+            }
+            Event::Nick { old, new } => {
+                if same(&old, &me) {
+                    if let Some(n) = self.net_mut(id) {
+                        n.nick = new.clone();
+                    }
+                }
+                let known: Vec<usize> = (0..self.bufs.len())
+                    .filter(|&i| self.bufs[i].net == id && self.bufs[i].members.iter().any(|(_, n)| same(n, &old) || same(n, &new)))
+                    .collect();
+                let text = if same(&old, &me) { format!("You are now known as {new}") } else { format!("{old} is now known as {new}") };
+                for i in known {
+                    self.line(i, LineKind::Info, &text);
+                }
+                if let Some(i) = self.find(id, &old).filter(|&i| self.bufs[i].kind == Kind::Query) {
+                    self.bufs[i].name = new;
+                }
+            }
+            Event::Topic { channel, topic } => {
+                if let Some(idx) = self.find(id, &channel) {
+                    let t = topic.map(|t| format::strip(&t)).filter(|t| !t.is_empty());
+                    let shown = match &t {
+                        Some(t) => format!("Topic: {t}"),
+                        None => "No topic is set.".to_owned(),
+                    };
+                    self.bufs[idx].topic = t;
+                    self.line(idx, LineKind::Info, &shown);
+                }
+            }
+            Event::Members { channel, members } => {
+                if let Some(idx) = self.find(id, &channel) {
+                    self.bufs[idx].members = members;
+                }
+            }
+            Event::Mode { target, by, changes } => {
+                let mut s = String::new();
+                let mut sign = ' ';
+                let mut args = Vec::new();
+                for c in &changes {
+                    let sg = if c.adding { '+' } else { '-' };
+                    if sg != sign {
+                        s.push(sg);
+                        sign = sg;
+                    }
+                    s.push(c.mode);
+                    if let Some(a) = &c.arg {
+                        args.push(a.clone());
+                    }
+                }
+                let line = format!("{} sets mode {s}{}{}", by.as_deref().unwrap_or("The server"), if args.is_empty() { "" } else { " " }, args.join(" "));
+                let idx = self.find(id, &target).unwrap_or_else(|| self.status_of(id));
+                if is_channel(&target) {
+                    for c in &changes {
+                        // ranks and lists (op, voice, bans...) are not channel flags
+                        if "beIqaohv".contains(c.mode) {
+                            continue;
+                        }
+                        let modes = &mut self.bufs[idx].modes;
+                        modes.retain(|m| m != c.mode);
+                        if c.adding {
+                            modes.push(c.mode);
+                        }
+                    }
+                }
+                self.line(idx, LineKind::Info, &line);
+            }
+            Event::Invite { by, nick, channel } => {
+                let text = if same(&nick, &me) { format!("{by} invites you to {channel} (/join {channel})") } else { format!("{by} invited {nick} to {channel}") };
+                self.here_or_status(id, LineKind::Info, &text);
+            }
+            Event::React { nick, target, emoji, remove, .. } => {
+                if let Some(idx) = self.find(id, &target) {
+                    self.line(idx, LineKind::Info, &format!("{nick} {} {emoji}", if remove { "took back" } else { "reacted" }));
+                }
+            }
+            Event::StandardReply { kind, command, code, text } => {
+                self.here_or_status(id, if kind == "FAIL" { LineKind::Error } else { LineKind::Info }, &format!("{kind} {command} {code}: {text}"));
+            }
+            Event::NetSplit { servers, nicks, channels } => {
+                let text = format!("Netsplit {}: {} people quit", servers.join(" "), nicks.len());
+                for ch in channels {
+                    if let Some(idx) = self.find(id, &ch) {
+                        self.line(idx, LineKind::Part, &text);
+                    }
+                }
+            }
+            Event::NetJoin { servers, nicks, channels } => {
+                let text = format!("Netjoin {}: {} people back", servers.join(" "), nicks.len());
+                for ch in channels {
+                    if let Some(idx) = self.find(id, &ch) {
+                        self.line(idx, LineKind::Join, &text);
+                    }
+                }
+            }
+            Event::ListStart => self.status_line(id, LineKind::Info, "Channel list:"),
+            Event::ListEntry { channel, users, topic } => {
+                let text = format!("{channel} ({users}) {}", format::strip(&topic));
+                self.status_line(id, LineKind::Info, text.trim_end());
+            }
+            Event::ListEnd => self.status_line(id, LineKind::Info, "End of the channel list."),
+            Event::Numeric { code: 324, params } => {
+                // the modes of a channel we asked about: `#chan +nt [args]`
+                if let (Some(ch), Some(m)) = (params.first(), params.get(1)) {
+                    if let Some(idx) = self.find(id, ch) {
+                        self.bufs[idx].modes = m.trim_start_matches('+').chars().filter(|c| c.is_ascii_alphabetic()).collect();
+                    }
+                }
+            }
+            Event::Numeric { code, params } => {
+                let text = format::strip(&params.join(" "));
+                let on_this_net = self.bufs[self.active].net == id;
+                // answers to something the user asked, and errors, go to the window being looked at
+                let here = on_this_net && (matches!(code, 301 | 307 | 311..=319 | 330 | 338 | 378 | 379 | 671) || code >= 400);
+                let kind = if code >= 400 && code < 600 { LineKind::Error } else { LineKind::Info };
+                if here {
+                    self.here(kind, &text);
+                } else {
+                    self.status_line(id, kind, &text);
+                }
+            }
+            Event::Error { text } => self.status_line(id, LineKind::Error, &text),
+            Event::Disconnected { reason } => {
+                if let Some(n) = self.net_mut(id) {
+                    n.state = NetState::Offline;
+                }
+                let line = format!("Disconnected: {reason}");
+                for i in 0..self.bufs.len() {
+                    if self.bufs[i].net == id {
+                        if self.bufs[i].kind == Kind::Channel {
+                            self.bufs[i].joined = false;
+                            self.bufs[i].members.clear();
+                        }
+                        self.line(i, LineKind::Error, &line);
+                    }
+                }
+            }
+            // not shown (yet)
+            Event::Away { .. }
+            | Event::Account { .. }
+            | Event::ChgHost { .. }
+            | Event::SetName { .. }
+            | Event::Metadata { .. }
+            | Event::ReadMarker { .. }
+            | Event::Label { .. }
+            | Event::Typing { .. }
+            | Event::NamesDone { .. }
+            | Event::Presence { .. } => {}
+        }
+    }
+
+    fn here_or_status(&mut self, net: NetId, kind: LineKind, text: &str) {
+        if self.bufs[self.active].net == net {
+            self.here(kind, text);
+        } else {
+            self.status_line(net, kind, text);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_chat(&mut self, id: NetId, me: &str, source: &Source, target: &str, text: &str, kind: ChatKind, time: Option<&str>) {
+        let from_me = same(&source.name, me);
+        let server = source.user.is_none() && source.host.is_none() && (source.name.contains('.') || source.name == "*" || source.name.is_empty());
+        let idx = if is_channel(target) {
+            self.ensure(id, Kind::Channel, target)
+        } else if kind == ChatKind::Notice && server {
+            self.status_of(id)
+        } else if from_me {
+            self.ensure(id, Kind::Query, target)
+        } else if kind == ChatKind::Notice && self.find(id, &source.name).is_none() {
+            // a notice (often from a service) with no conversation open: where the user is looking
+            if self.bufs[self.active].net == id {
+                self.active
+            } else {
+                self.status_of(id)
+            }
+        } else {
+            self.ensure(id, Kind::Query, &source.name)
+        };
+        let plain = format::strip(text);
+        let mention = !from_me && (!is_channel(target) && kind != ChatKind::Notice || mentions(&plain, me));
+        let line_kind = match kind {
+            ChatKind::Message => LineKind::Chat,
+            ChatKind::Notice => LineKind::Notice,
+            ChatKind::Action => LineKind::Action,
+        };
+        let time = time.and_then(clock::iso_to_hhmm).unwrap_or_else(clock::now_hhmm);
+        self.push(idx, Line { time, kind: line_kind, nick: source.name.clone(), text: plain, mention, mine: from_me });
+    }
+
+    // ---- keys ----------------------------------------------------------------------------------------------------
+
+    pub fn on_paste(&mut self, s: &str) {
+        self.input.insert_str(s);
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('q') if ctrl => self.exec(Command::Quit(None)),
+            KeyCode::Char('p') if ctrl => self.select_offset(-1),
+            KeyCode::Char('n') if ctrl => self.select_offset(1),
+            KeyCode::Left if alt => self.select_offset(-1),
+            KeyCode::Right if alt => self.select_offset(1),
+            KeyCode::Char(c @ '0'..='9') if alt => {
+                let n = if c == '0' { 10 } else { c as usize - '0' as usize };
+                self.select(n - 1);
+            }
+            KeyCode::Char('a') if ctrl => self.input.home(),
+            KeyCode::Char('e') if ctrl => self.input.end(),
+            KeyCode::Char('w') if ctrl => self.input.kill_word(),
+            KeyCode::Char('u') if ctrl => self.input.kill_to_start(),
+            KeyCode::Char('k') if ctrl => self.input.kill_to_end(),
+            KeyCode::Char(c) if !ctrl && !alt => self.input.insert(c),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right => self.input.right(),
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Up => self.input.history_prev(),
+            KeyCode::Down => self.input.history_next(),
+            KeyCode::Tab => {
+                let names = self.candidates();
+                self.input.complete(&names);
+            }
+            KeyCode::PageUp => {
+                let step = (self.page / 2).max(1);
+                self.bufs[self.active].scroll += step;
+            }
+            KeyCode::PageDown => {
+                let step = (self.page / 2).max(1);
+                let b = &mut self.bufs[self.active];
+                b.scroll = b.scroll.saturating_sub(step);
+            }
+            KeyCode::F(11) => {
+                let step = (self.page / 2).max(1);
+                let b = &mut self.bufs[self.active];
+                b.nick_scroll = b.nick_scroll.saturating_sub(step);
+            }
+            KeyCode::F(12) => {
+                let step = (self.page / 2).max(1);
+                self.bufs[self.active].nick_scroll += step;
+            }
+            KeyCode::F(2) => self.show_buffers = !self.show_buffers,
+            KeyCode::F(3) => self.show_nicks = !self.show_nicks,
+            KeyCode::Enter => {
+                let line = self.input.take();
+                if !line.trim().is_empty() {
+                    self.exec(command::parse(&line));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Words Tab can complete: the nicks of this window, the other windows, and the commands.
+    fn candidates(&self) -> Vec<String> {
+        let b = self.active_buf();
+        let mut v: Vec<String> = b.members.iter().map(|(_, n)| n.clone()).collect();
+        v.extend(self.bufs.iter().filter(|x| x.net == b.net && x.kind != Kind::Status).map(|x| x.name.clone()));
+        if self.input.text().starts_with('/') && !self.input.text().contains(' ') {
+            v.extend(["/join", "/part", "/msg", "/query", "/me", "/nick", "/quit", "/server", "/topic", "/kick", "/mode", "/whois", "/away", "/list", "/names", "/invite", "/raw", "/close", "/clear", "/help", "/window", "/disconnect", "/notice"].map(String::from));
+        }
+        v
+    }
+
+    // ---- commands ------------------------------------------------------------------------------------------------
+
+    /// The network of the window being looked at, if it is connected.
+    fn online(&mut self) -> Option<NetId> {
+        let id = self.bufs[self.active].net;
+        if self.net(id).is_some_and(|n| n.state == NetState::Online) {
+            Some(id)
+        } else {
+            self.here(LineKind::Error, "Not connected. Use /server <host> to connect.");
+            None
+        }
+    }
+
+    /// Say `text` to `target`: sent in pieces, and shown here unless the server sends it back to us.
+    fn say_to(&mut self, net: NetId, target: &str, text: &str, action: bool, notice: bool) {
+        let nick = self.net(net).map(|n| n.nick.clone()).unwrap_or_default();
+        let echo = self.net(net).is_some_and(|n| n.echo);
+        let shown = text::mask_secret(target, text);
+        for piece in text::split_message(text, MAX_TEXT) {
+            let body = if action { format!("\u{1}ACTION {piece}\u{1}") } else { piece.clone() };
+            self.send(net, if notice { "NOTICE" } else { "PRIVMSG" }, &[target, &body]);
+        }
+        if !echo {
+            let idx = if is_channel(target) {
+                self.ensure(net, Kind::Channel, target)
+            } else if notice && self.find(net, target).is_none() {
+                self.bufs.iter().position(|b| b.net == net && b.kind == Kind::Status).unwrap_or(0)
+            } else if text::mask_secret(target, text) != text {
+                self.status_of(net) // a login to a service is not kept in a window of its own
+            } else {
+                self.ensure(net, Kind::Query, target)
+            };
+            let kind = if action { LineKind::Action } else if notice { LineKind::Notice } else { LineKind::Chat };
+            self.push(idx, Line { time: clock::now_hhmm(), kind, nick, text: shown, mention: false, mine: true });
+        }
+    }
+
+    pub fn exec(&mut self, cmd: Command) {
+        let cur = self.bufs[self.active].net;
+        let (name, kind) = (self.bufs[self.active].name.clone(), self.bufs[self.active].kind);
+        match cmd {
+            Command::Say(t) => {
+                if kind == Kind::Status {
+                    self.here(LineKind::Error, "This window is for the server. /join #channel or /query nick first.");
+                } else if let Some(id) = self.online() {
+                    self.say_to(id, &name, &t, false, false);
+                }
+            }
+            Command::Join(ch, key) => {
+                if let Some(id) = self.online() {
+                    match key {
+                        Some(k) => self.send(id, "JOIN", &[&ch, &k]),
+                        None => self.send(id, "JOIN", &[&ch]),
+                    }
+                }
+            }
+            Command::Part(ch, why) => {
+                let ch = ch.or_else(|| (kind == Kind::Channel).then(|| name.clone()));
+                match (ch, self.online()) {
+                    (Some(ch), Some(id)) => match why {
+                        Some(w) => self.send(id, "PART", &[&ch, &w]),
+                        None => self.send(id, "PART", &[&ch]),
+                    },
+                    (None, Some(_)) => self.here(LineKind::Error, "This is not a channel window. Usage: /part #channel"),
+                    _ => {}
+                }
+            }
+            Command::Msg(target, t) => {
+                if let Some(id) = self.online() {
+                    self.say_to(id, &target, &t, false, false);
+                }
+            }
+            Command::Notice(target, t) => {
+                if let Some(id) = self.online() {
+                    self.say_to(id, &target, &t, false, true);
+                }
+            }
+            Command::Query(nick, t) => {
+                if let Some(id) = self.online() {
+                    let idx = self.ensure(id, Kind::Query, &nick);
+                    self.select(idx);
+                    if let Some(t) = t {
+                        self.say_to(id, &nick, &t, false, false);
+                    }
+                }
+            }
+            Command::Me(t) => {
+                if kind == Kind::Status {
+                    self.here(LineKind::Error, "This window is for the server.");
+                } else if let Some(id) = self.online() {
+                    self.say_to(id, &name, &t, true, false);
+                }
+            }
+            Command::Nick(n) => {
+                self.settings.nick = n.clone();
+                if let Some(id) = self.online() {
+                    self.send(id, "NICK", &[&n]);
+                } else if let Some(net) = self.net_mut(cur) {
+                    net.nick = n;
+                }
+            }
+            Command::Quit(why) => {
+                let why = why.or_else(|| Some(self.settings.quit_msg.clone()).filter(|m| !m.is_empty()));
+                for id in self.nets.iter().filter(|n| matches!(n.state, NetState::Online | NetState::Connecting)).map(|n| n.id).collect::<Vec<_>>() {
+                    self.out.push(Out::Quit(id, why.clone()));
+                }
+                self.out.push(Out::Exit);
+            }
+            Command::Server(spec) => self.connect(spec, Vec::new()),
+            Command::Disconnect(why) => {
+                let live = self.net(cur).is_some_and(|n| matches!(n.state, NetState::Online | NetState::Connecting));
+                if live {
+                    let why = why.or_else(|| Some(self.settings.quit_msg.clone()).filter(|m| !m.is_empty()));
+                    self.out.push(Out::Quit(cur, why));
+                } else {
+                    self.here(LineKind::Error, "Not connected.");
+                }
+            }
+            Command::Topic(t) => {
+                if kind != Kind::Channel {
+                    self.here(LineKind::Error, "This is not a channel window.");
+                } else if let Some(id) = self.online() {
+                    match t {
+                        Some(t) => self.send(id, "TOPIC", &[&name, &t]),
+                        None => self.send(id, "TOPIC", &[&name]),
+                    }
+                }
+            }
+            Command::Kick(nick, why) => {
+                if kind != Kind::Channel {
+                    self.here(LineKind::Error, "This is not a channel window.");
+                } else if let Some(id) = self.online() {
+                    match why {
+                        Some(w) => self.send(id, "KICK", &[&name, &nick, &w]),
+                        None => self.send(id, "KICK", &[&name, &nick]),
+                    }
+                }
+            }
+            Command::Mode(args) => {
+                if let Some(id) = self.online() {
+                    let mut parts: Vec<&str> = args.split_whitespace().collect();
+                    // `/mode +o bob` in a channel window means that channel
+                    if parts.first().is_none_or(|p| p.starts_with(['+', '-'])) && kind == Kind::Channel {
+                        parts.insert(0, &name);
+                    }
+                    if parts.is_empty() {
+                        self.here(LineKind::Error, "Usage: /mode [target] <modes> [args]");
+                    } else {
+                        self.send(id, "MODE", &parts);
+                    }
+                }
+            }
+            Command::Whois(n) => {
+                if let Some(id) = self.online() {
+                    self.send(id, "WHOIS", &[&n]);
+                }
+            }
+            Command::Away(why) => {
+                if let Some(id) = self.online() {
+                    match why {
+                        Some(w) => self.send(id, "AWAY", &[&w]),
+                        None => self.send(id, "AWAY", &[]),
+                    }
+                }
+            }
+            Command::List(mask) => {
+                if let Some(id) = self.online() {
+                    match mask {
+                        Some(m) => self.send(id, "LIST", &[&m]),
+                        None => self.send(id, "LIST", &[]),
+                    }
+                }
+            }
+            Command::Names(ch) => {
+                let ch = ch.or_else(|| (kind == Kind::Channel).then(|| name.clone()));
+                if let (Some(ch), Some(id)) = (ch, self.online()) {
+                    self.send(id, "NAMES", &[&ch]);
+                }
+            }
+            Command::Invite(nick, ch) => {
+                let ch = ch.or_else(|| (kind == Kind::Channel).then(|| name.clone()));
+                match (ch, self.online()) {
+                    (Some(ch), Some(id)) => self.send(id, "INVITE", &[&nick, &ch]),
+                    (None, Some(_)) => self.here(LineKind::Error, "Usage: /invite <nick> <#channel>"),
+                    _ => {}
+                }
+            }
+            Command::Raw(line) => {
+                if let Some(id) = self.online() {
+                    match Message::parse(&line) {
+                        Ok(m) => self.out.push(Out::Send(id, m)),
+                        Err(e) => self.here(LineKind::Error, &format!("Not a valid IRC line: {e}")),
+                    }
+                }
+            }
+            Command::Close => {
+                if kind == Kind::Status {
+                    self.here(LineKind::Error, "The server window cannot be closed (use /disconnect).");
+                } else {
+                    if kind == Kind::Channel && self.bufs[self.active].joined {
+                        if let Some(id) = self.online() {
+                            self.send(id, "PART", &[&name]);
+                        }
+                    }
+                    self.bufs.remove(self.active);
+                    self.active = self.active.saturating_sub(1).min(self.bufs.len() - 1);
+                    self.select(self.active);
+                }
+            }
+            Command::Clear => {
+                let b = &mut self.bufs[self.active];
+                b.lines.clear();
+                b.scroll = 0;
+            }
+            Command::Help => {
+                for l in HELP {
+                    self.here(LineKind::Info, l);
+                }
+            }
+            Command::Window(n) => {
+                if n <= self.bufs.len() {
+                    self.select(n - 1);
+                } else {
+                    self.here(LineKind::Error, &format!("There are only {} windows.", self.bufs.len()));
+                }
+            }
+            Command::Bad(why) => self.here(LineKind::Error, &why),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chimerairc_proto::Ctcp;
+
+    fn app() -> App {
+        let mut s = Settings::default();
+        s.nick = "me".into();
+        s.user = "me".into();
+        App::new(s)
+    }
+
+    fn src(s: &str) -> Source {
+        Source::parse(s)
+    }
+
+    /// An app with one connected network (id 1) showing its status window.
+    fn online() -> App {
+        let mut a = app();
+        a.connect(ServerSpec { host: "irc.test".into(), port: 6697, tls: true }, vec!["#rust".into()]);
+        a.take_out();
+        a.on_net(1, Event::Connected);
+        a.on_net(1, Event::Registered { nick: "me".into() });
+        a
+    }
+
+    fn texts(a: &App, idx: usize) -> Vec<String> {
+        a.bufs[idx].lines.iter().map(|l| l.text.clone()).collect()
+    }
+
+    fn chat(from: &str, target: &str, text: &str) -> Event {
+        Event::Chat { source: src(from), target: target.into(), text: text.into(), kind: ChatKind::Message, time: Some("2024-05-05T10:00:00.000Z".into()), msgid: None, reply_to: None }
+    }
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    fn type_line(a: &mut App, s: &str) {
+        for c in s.chars() {
+            a.on_key(key(KeyCode::Char(c)));
+        }
+        a.on_key(key(KeyCode::Enter));
+    }
+
+    fn sent(out: Vec<Out>) -> Vec<String> {
+        out.into_iter()
+            .filter_map(|o| match o {
+                Out::Send(_, m) => Some(m.encode()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn connecting_makes_a_window_and_asks_for_the_connection() {
+        let mut a = app();
+        type_line(&mut a, "/server irc.test");
+        assert_eq!(a.bufs.len(), 2);
+        assert_eq!(a.active_buf().name, "irc.test");
+        let out = a.take_out();
+        assert!(matches!(&out[0], Out::Connect { host, port: 6697, tls: true, nick, .. } if host == "irc.test" && nick == "me"));
+        // once logged in, the channels of the settings are joined
+        let mut a = app();
+        a.connect(ServerSpec { host: "h".into(), port: 6667, tls: false }, vec!["#a".into(), "#b".into()]);
+        a.take_out();
+        a.on_net(1, Event::Registered { nick: "me".into() });
+        assert_eq!(sent(a.take_out()), ["JOIN #a", "JOIN #b"]);
+        assert_eq!(a.net(1).unwrap().state, NetState::Online);
+    }
+
+    #[test]
+    fn a_second_server_command_reuses_an_unconnected_window_and_adds_a_new_one_otherwise() {
+        let mut a = app();
+        a.connect(ServerSpec { host: "one".into(), port: 6697, tls: true }, vec![]);
+        a.on_net(1, Event::Disconnected { reason: "gone".into() });
+        a.connect(ServerSpec { host: "two".into(), port: 6697, tls: true }, vec![]);
+        assert_eq!(a.nets.len(), 1, "the dead network is used again");
+        assert_eq!(a.bufs[a.active].name, "two");
+        a.connect(ServerSpec { host: "three".into(), port: 6697, tls: true }, vec![]);
+        assert_eq!(a.nets.len(), 2, "a live network is left alone");
+    }
+
+    #[test]
+    fn joining_opens_and_selects_a_channel_window() {
+        let mut a = online();
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        assert_eq!(a.active_buf().name, "#rust");
+        assert!(a.active_buf().joined);
+        a.on_net(1, Event::Members { channel: "#rust".into(), members: vec![("@".into(), "op".into()), ("".into(), "me".into())] });
+        a.on_net(1, Event::Topic { channel: "#rust".into(), topic: Some("\u{2}Welcome\u{2} to #rust".into()) });
+        assert_eq!(a.active_buf().topic.as_deref(), Some("Welcome to #rust"));
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "bob".into(), account: None, realname: None });
+        assert!(texts(&a, a.active).contains(&"bob joined".to_string()));
+        a.on_net(1, Event::Quit { nick: "bob".into(), reason: Some("Ping timeout".into()), channels: vec!["#rust".into()] });
+        assert!(texts(&a, a.active).contains(&"bob quit (Ping timeout)".to_string()));
+    }
+
+    #[test]
+    fn chat_goes_to_the_right_window_and_counts_what_is_unread() {
+        let mut a = online();
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        let rust = a.active;
+        a.select(0);
+        a.on_net(1, chat("bob!b@h", "#rust", "hello everyone"));
+        a.on_net(1, chat("bob!b@h", "#rust", "me: are you there?"));
+        assert_eq!(a.bufs[rust].unread, 2);
+        assert!(a.bufs[rust].mention, "saying our nick marks the window");
+        assert_eq!(a.bufs[rust].lines[1].text, "hello everyone");
+        // a private message opens a window of its own and always counts as a mention
+        a.on_net(1, chat("carol!c@h", "me", "psst"));
+        let q = a.find(1, "carol").unwrap();
+        assert_eq!(a.bufs[q].kind, Kind::Query);
+        assert!(a.bufs[q].mention);
+        // looking at a window clears its count
+        a.select(rust);
+        assert_eq!((a.bufs[rust].unread, a.bufs[rust].mention), (0, false));
+        a.on_net(1, chat("bob!b@h", "#rust", "and now"));
+        assert_eq!(a.bufs[rust].unread, 0, "the window being read does not count");
+    }
+
+    #[test]
+    fn words_are_matched_as_words() {
+        assert!(mentions("hey Me, hi", "me"));
+        assert!(mentions("me", "me"));
+        assert!(!mentions("meeting at five", "me"));
+        assert!(!mentions("some_me", "me"));
+        assert!(!mentions("anything", ""));
+    }
+
+    #[test]
+    fn notices_from_servers_and_services_land_somewhere_sensible() {
+        let mut a = online();
+        let status = a.status_of(1);
+        a.on_net(1, Event::Chat { source: src("irc.test"), target: "me".into(), text: "*** Looking up your hostname".into(), kind: ChatKind::Notice, time: None, msgid: None, reply_to: None });
+        assert_eq!(texts(&a, status).last().unwrap(), "*** Looking up your hostname");
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        let rust = a.active;
+        a.on_net(1, Event::Chat { source: src("NickServ!NickServ@services"), target: "me".into(), text: "You are now identified".into(), kind: ChatKind::Notice, time: None, msgid: None, reply_to: None });
+        assert_eq!(texts(&a, rust).last().unwrap(), "You are now identified", "shown where the user is looking");
+        assert!(a.find(1, "NickServ").is_none(), "and no window is opened for it");
+    }
+
+    #[test]
+    fn our_own_lines_are_shown_unless_the_server_echoes_them() {
+        let mut a = online();
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        a.take_out();
+        type_line(&mut a, "hello world");
+        assert_eq!(sent(a.take_out()), ["PRIVMSG #rust :hello world"]);
+        assert_eq!(texts(&a, a.active).last().unwrap(), "hello world");
+        assert!(a.active_buf().lines.last().unwrap().mine);
+        let before = a.active_buf().lines.len();
+        a.on_net(1, Event::CapsEnabled { enabled: vec!["echo-message".into()] });
+        type_line(&mut a, "again");
+        assert_eq!(a.active_buf().lines.len(), before, "the server will send it back");
+        assert_eq!(sent(a.take_out()), ["PRIVMSG #rust again"]);
+        a.on_net(1, chat("me!me@h", "#rust", "again"));
+        assert_eq!(a.active_buf().lines.len(), before + 1);
+        assert!(a.active_buf().lines.last().unwrap().mine && !a.active_buf().lines.last().unwrap().mention);
+    }
+
+    #[test]
+    fn commands_become_the_right_messages() {
+        let mut a = online();
+        a.take_out();
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        type_line(&mut a, "/me waves");
+        type_line(&mut a, "/topic New topic here");
+        type_line(&mut a, "/mode +m");
+        type_line(&mut a, "/kick bob spam");
+        type_line(&mut a, "/whois alice");
+        type_line(&mut a, "/away lunch");
+        type_line(&mut a, "/away");
+        type_line(&mut a, "/nick other");
+        type_line(&mut a, "/notice #rust heads up");
+        type_line(&mut a, "/part bye");
+        assert_eq!(
+            sent(a.take_out()),
+            [
+                "MODE #rust",
+                "PRIVMSG #rust :\u{1}ACTION waves\u{1}",
+                "TOPIC #rust :New topic here",
+                "MODE #rust +m",
+                "KICK #rust bob spam",
+                "WHOIS alice",
+                "AWAY lunch",
+                "AWAY",
+                "NICK other",
+                "NOTICE #rust :heads up",
+                "PART #rust bye",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_private_conversation_and_a_login_to_services() {
+        let mut a = online();
+        a.take_out();
+        type_line(&mut a, "/query alice hi");
+        assert_eq!(a.active_buf().name, "alice");
+        assert_eq!(sent(a.take_out()), ["PRIVMSG alice hi"]);
+        type_line(&mut a, "/msg NickServ identify hunter2");
+        assert_eq!(sent(a.take_out()), ["PRIVMSG NickServ :identify hunter2"]);
+        let all: Vec<String> = (0..a.bufs.len()).flat_map(|i| texts(&a, i)).collect();
+        assert!(!all.iter().any(|t| t.contains("hunter2")), "the password is not shown: {all:?}");
+        assert!(all.iter().any(|t| t == "identify ******"));
+        assert!(a.find(1, "NickServ").is_none());
+    }
+
+    #[test]
+    fn long_text_is_sent_in_pieces() {
+        let mut a = online();
+        a.take_out();
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        type_line(&mut a, &"word ".repeat(200));
+        let out = sent(a.take_out());
+        assert!(out.len() >= 3);
+        assert!(out.iter().all(|l| l.len() < 400 + 16));
+    }
+
+    #[test]
+    fn nothing_is_sent_while_disconnected_or_in_the_server_window() {
+        let mut a = app();
+        type_line(&mut a, "hello");
+        type_line(&mut a, "/join #x");
+        assert!(a.take_out().is_empty());
+        assert!(texts(&a, 0).iter().any(|t| t.contains("Not connected") || t.contains("server")));
+        let mut b = online();
+        b.take_out();
+        type_line(&mut b, "hello");
+        assert!(b.take_out().is_empty(), "the server window is not a place to talk");
+    }
+
+    #[test]
+    fn disconnect_marks_everything_and_clears_the_lists() {
+        let mut a = online();
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        a.on_net(1, Event::Members { channel: "#rust".into(), members: vec![("".into(), "me".into())] });
+        a.on_net(1, Event::Disconnected { reason: "Ping timeout".into() });
+        assert_eq!(a.net(1).unwrap().state, NetState::Offline);
+        let b = &a.bufs[a.find(1, "#rust").unwrap()];
+        assert!(!b.joined && b.members.is_empty());
+        assert!(b.lines.last().unwrap().text.contains("Ping timeout"));
+    }
+
+    #[test]
+    fn nick_changes_rename_queries_and_ours() {
+        let mut a = online();
+        a.on_net(1, Event::Join { channel: "#rust".into(), nick: "me".into(), account: None, realname: None });
+        a.on_net(1, Event::Members { channel: "#rust".into(), members: vec![("".into(), "bob".into()), ("".into(), "me".into())] });
+        a.on_net(1, chat("bob!b@h", "me", "hi"));
+        a.on_net(1, Event::Nick { old: "bob".into(), new: "robert".into() });
+        assert!(a.find(1, "robert").is_some() && a.find(1, "bob").is_none());
+        assert!(texts(&a, a.find(1, "#rust").unwrap()).contains(&"bob is now known as robert".to_string()));
+        a.on_net(1, Event::Nick { old: "me".into(), new: "me2".into() });
+        assert_eq!(a.net(1).unwrap().nick, "me2");
+    }
+
+    #[test]
+    fn window_keys_and_commands_move_between_windows() {
+        let mut a = online();
+        a.on_net(1, Event::Join { channel: "#a".into(), nick: "me".into(), account: None, realname: None });
+        a.on_net(1, Event::Join { channel: "#b".into(), nick: "me".into(), account: None, realname: None });
+        assert_eq!(a.active_buf().name, "#b");
+        a.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(a.active_buf().name, "#a");
+        a.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        a.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(a.active, 0, "wraps around to the first window");
+        a.on_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert_eq!(a.active_buf().name, "#a");
+        type_line(&mut a, "/window 4");
+        assert_eq!(a.active_buf().name, "#b");
+        type_line(&mut a, "/close");
+        assert_eq!(a.bufs.len(), 3);
+        assert!(sent(a.take_out()).contains(&"PART #b".to_string()));
+    }
+
+    #[test]
+    fn scrolling_keeps_the_place_when_new_lines_arrive() {
+        let mut a = online();
+        a.on_net(1, Event::Join { channel: "#a".into(), nick: "me".into(), account: None, realname: None });
+        for i in 0..30 {
+            a.on_net(1, chat("bob!b@h", "#a", &format!("line {i}")));
+        }
+        a.page = 10;
+        a.on_key(key(KeyCode::PageUp));
+        assert_eq!(a.active_buf().scroll, 5);
+        a.on_net(1, chat("bob!b@h", "#a", "newer"));
+        assert_eq!(a.active_buf().scroll, 6);
+        a.on_key(key(KeyCode::PageDown));
+        a.on_key(key(KeyCode::PageDown));
+        assert_eq!(a.active_buf().scroll, 0);
+    }
+
+    #[test]
+    fn quitting_says_goodbye_to_every_live_network_and_exits() {
+        let mut a = online();
+        a.take_out();
+        a.settings.quit_msg = "Bye".into();
+        a.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert_eq!(a.take_out(), vec![Out::Quit(1, Some("Bye".into())), Out::Exit]);
+    }
+
+    #[test]
+    fn numerics_and_errors_are_shown() {
+        let mut a = online();
+        a.on_net(1, Event::Numeric { code: 372, params: vec!["- Welcome".into()] });
+        assert_eq!(texts(&a, a.status_of(1)).last().unwrap(), "- Welcome");
+        a.on_net(1, Event::Join { channel: "#a".into(), nick: "me".into(), account: None, realname: None });
+        a.on_net(1, Event::Numeric { code: 401, params: vec!["ghost".into(), "No such nick".into()] });
+        let last = a.active_buf().lines.last().unwrap();
+        assert_eq!((last.kind, last.text.as_str()), (LineKind::Error, "ghost No such nick"));
+        a.on_net(1, Event::Ctcp { source: src("x!y@z"), target: "me".into(), ctcp: Ctcp { command: "VERSION".into(), args: String::new() }, reply: false });
+        assert!(a.active_buf().lines.last().unwrap().text.contains("VERSION"));
+    }
+}
