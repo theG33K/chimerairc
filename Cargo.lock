@@ -204,7 +204,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chimerairc"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "chimerairc-core",
  "chimerairc-lists",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "chimerairc-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "chimerairc-proto",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "chimerairc-lists"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "chimerairc-core",
  "chimerairc-proto",
@@ -242,11 +242,11 @@ dependencies = [
 
 [[package]]
 name = "chimerairc-proto"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "chimerairc-tui"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "chimerairc-core",
  "chimerairc-lists",
