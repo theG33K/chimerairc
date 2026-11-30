@@ -37,6 +37,21 @@ The signature is timestamped (`-TimestampUrl`, DigiCert by default; pass `""` fo
 certificate expires. A self-signed certificate signs fine but Windows will not trust it, which is only good for
 testing. The signing step was tested with a throw-away self-signed certificate; no real certificate was used.
 
+## The Linux tarball
+
+`packaging/linux/build-tarball.sh` builds the terminal client as one static program (the musl target, so nothing of
+the system's libraries is needed) and writes `dist/chimerairc-tui-<version>-linux-x86_64.tar.gz` and a `.sha256` file.
+Inside: the program, `LICENSE`, `README.txt` and an example `tui.ini.example`. The archive is made the same way every
+time (sorted, no owner, fixed dates). The release workflow does this on Ubuntu for every version tag.
+
+You need `musl-gcc` and the Rust musl target; on Arch Linux `pacman -S rust-musl musl`, on Debian and Ubuntu
+`apt install musl-tools` and `rustup target add x86_64-unknown-linux-musl`. (`rust-toolchain.toml` pins the Windows
+toolchain: use `RUSTUP_TOOLCHAIN=stable` with rustup.)
+
+```sh
+packaging/linux/build-tarball.sh
+```
+
 ## The icon
 
 `packaging\chimerairc-logo.webp` is the artwork. `packaging\make-icon.ps1 -Source packaging\chimerairc-logo.webp -OutIco crates\chimerairc-gui\assets\chimerairc.ico` makes the multi-size icon from it (16 to 256 pixels, the dark area outside the rounded square made transparent). Windows PowerShell with the Windows WebP codec is enough; nothing is installed.

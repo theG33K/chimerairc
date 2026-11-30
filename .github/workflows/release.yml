@@ -1,5 +1,8 @@
 # Build, test, (sign) and publish a release when a version tag is pushed (git tag v0.1.6 && git push origin v0.1.6).
 #
+# Two jobs build the files (the Windows installer and ZIP, and the static Linux tarball of the terminal client); a last
+# job puts them in one GitHub release with a single SHA256SUMS.txt.
+#
 # Signing: once the project is set up with SignPath (see packaging/signpath/README.md) and the repository has the
 # variable SIGNPATH_ORGANIZATION_ID and the secret SIGNPATH_API_TOKEN, the exe and the MSI are signed by SignPath
 # (each signing request waits for a manual approval there). Without them the same workflow makes unsigned files.
@@ -21,8 +24,6 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    permissions:
-      contents: write   # to create the release
     env:
       SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
       SIGNPATH_PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG || 'chimerairc' }}
@@ -147,17 +148,79 @@ jobs:
           name: release-files
           path: release
 
-      - name: Publish the release
-        if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+  # The terminal client for Linux: one static file (musl), so it runs on any distribution.
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml pins the Windows (GNU) toolchain for the Windows build
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
         run: |
-          $ErrorActionPreference = 'Continue'
-          $files = Get-ChildItem release -File | ForEach-Object { $_.FullName }
-          gh release view $env:GITHUB_REF_NAME *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:GITHUB_REF_NAME @files --clobber
-          } else {
-            gh release create $env:GITHUB_REF_NAME @files --title "ChimeraIRC $env:VERSION" --prerelease --generate-notes
-          }
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          rustup show
+
+      - name: Check the tag matches the version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          [ -n "$version" ] || { echo "no version in Cargo.toml"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml"; exit 1
+          fi
+
+      - name: Test
+        run: cargo test -p chimerairc-proto -p chimerairc-core -p chimerairc-lists -p chimerairc-tui
+
+      - name: Make the tarball
+        run: bash packaging/linux/build-tarball.sh
+
+      - name: Try the program that was built
+        run: |
+          mkdir try && tar -xzf dist/chimerairc-tui-*-linux-x86_64.tar.gz -C try
+          file try/*/chimerairc-tui
+          try/*/chimerairc-tui --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-files
+          path: |
+            dist/*.tar.gz
+
+  publish:
+    needs: [build, linux]
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to create the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-files
+          path: release
+
+      - name: One list of checksums for all the files
+        working-directory: release
+        run: |
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish the release
+        working-directory: release
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" ./* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ./* --title "ChimeraIRC $version" --prerelease --generate-notes
+          fi

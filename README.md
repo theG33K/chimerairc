@@ -49,6 +49,10 @@ Download `ChimeraIRC-<version>-x64.msi` (or the portable `.zip`) from the
 
 > The files are not code-signed yet, so Windows SmartScreen may say "unknown publisher": choose **More info → Run anyway**.
 
+**Linux (terminal client):** download `chimerairc-tui-<version>-linux-x86_64.tar.gz` from the same page, unpack it and run
+`./chimerairc-tui` (see [the terminal version](#-terminal-version-linux-in-progress)). It is one static file with no
+dependencies, so it runs on any distribution; check it against `SHA256SUMS.txt`.
+
 Or build it yourself (see [Build from source](#-build-from-source)).
 
 ## ⚡ Quick start

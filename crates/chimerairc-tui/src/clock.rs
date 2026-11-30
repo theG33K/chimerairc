@@ -48,7 +48,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+// (`libc::time_t` is flagged on musl because it will become 64-bit on every platform; on the 64-bit targets we build
+// for it already is, so the cast is exact)
 #[cfg(unix)]
+#[allow(deprecated)]
 fn local_offset(epoch: i64) -> i64 {
     let t = epoch as libc::time_t;
     // SAFETY: `tm` is plain data and `localtime_r` only writes into it.

@@ -1,0 +1,19 @@
+# ChimeraIRC terminal client: copy this to ~/.config/chimerairc/tui.ini and change what you like.
+# Lines starting with # are ignored. Passwords are never kept in any file: they are asked for when you connect.
+
+# who you are
+nick=yournick
+# user=yournick
+# realname=Your Name
+quit_msg=Leaving
+
+# ring the terminal bell for highlights, private messages and buddies coming online (/bell on|off in the program)
+# bell=1
+
+# networks to connect to when the program starts: host, port, tls or plain, and then in any order
+#   #channel,#channel   channels to join
+#   sasl=account        log in with SASL (the password is asked for each time)
+#   askpass             ask for a server password
+connect=irc.libera.chat 6697 tls #chimerairc-test
+# connect=irc.example.org 6697 tls #general sasl=myaccount
+# connect=irc.example.net 6667 plain
